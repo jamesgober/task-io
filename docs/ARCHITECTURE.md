@@ -98,7 +98,9 @@ Every step is bounded. A token mismatch at `complete`, `retry`, or `dead_letter`
 - **Can it help:** if the pool is at or above the core count and workers are CPU-bound (CPU time close to busy time), more workers cannot help; do not add any (I-23, I-37).
 - **Act:** move toward the target by at most the rate cap per interval; never past floor or cap; never reverse within the cooldown; hysteresis between the up and down thresholds.
 - **Retire:** one worker at a time, after it finishes its job; never below the floor.
-- The control law (model-based, AIMD, or PID) is chosen by W-12 *(pending I-21)*.
+- **Control law** *(I-21: chosen in simulation, pending W-12 on R1 and R2)*: model-based. Size for the larger of the arrival rate over the last 50 ms and a smoothed (2 s) rate: steps are met at once, lulls are not taken for the end of the load. AIMD and PID were dropped in simulation (AIMD never retired and ignored the CPU limit; PID wound up and reversed 7 to 15 times).
+- **Dead band:** grow when the target is at least max(2, 10%) above the pool, or above it while a job waits past half the wait target; shrink only when the target stays at least twice that below for the shrink hold, and only down to the top of the band. The hold doubles each time the pool grows within 5 s of shrinking (up to 30 s) and halves after 10 s without that.
+- **CPU-bound test** (I-23): CPU time close to busy time, *or* the pool's total CPU use at 90% of the cores or more. The first test alone fails when workers outnumber hardware threads: each gets a smaller share, so the pool looks blocked exactly when adding workers hurts.
 
 ### 5.4 Failing safe
 
