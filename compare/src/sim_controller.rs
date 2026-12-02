@@ -36,7 +36,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
 /// Time constant of the smoothed arrival rate.
-const LAMBDA_TAU_NS: f64 = 2e9;
+const LAMBDA_TAU_NS: f64 = 0.5e9;
 /// The window of the fast-up arrival rate.
 const UP_WINDOW_NS: f64 = 50e6;
 const MAX_HOLD_NS: u64 = 30_000_000_000;
@@ -203,7 +203,7 @@ impl Law {
                 cpu_aware,
                 p99_wait_ns,
             } => format!(
-                "model{}, wait {} us",
+                "model{} wait {} us",
                 if *cpu_aware {
                     ""
                 } else {
