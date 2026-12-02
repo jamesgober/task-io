@@ -26,6 +26,8 @@ mod proto_log;
 mod proto_wheel;
 mod report;
 mod retries;
+// Experiment I-21: the controller's control law, in simulation.
+mod sim_controller;
 // Experiment I-33: sleep lateness by primitive.
 mod sleep_probe;
 mod stats;
@@ -123,6 +125,7 @@ fn main() {
             "W-13" => w13(&o, &mut report),
             "D-01" => d01(&o, &mut report),
             "I-07" => i07(&o, &mut report),
+            "I-21" => i21(&o, &mut report),
             "I-28" => i28(&o, &mut report),
             "I-33" => i33(&o, &mut report),
             "I-43" => i43(&o, &mut report),
@@ -862,6 +865,111 @@ fn i07(o: &Opts, r: &mut Report) {
         .map(|_| proto_wheel::micro_heap(n, window, step))
         .collect();
     rows(r, "binary-heap", res);
+}
+
+/// Experiment I-21 (dev/RESEARCH.md): control laws for the controller on
+/// W-12's load step, in a deterministic simulation (no host noise). Not a
+/// gated suite: it chooses which laws go on to R1 and R2.
+fn i21(o: &Opts, r: &mut Report) {
+    use sim_controller::{Actuator, Kind, Law, Scenario};
+    let seeds: u64 = if o.quick { 3 } else { 10 };
+    for kind in [Kind::Blocking, Kind::Cpu] {
+        for poisson in [false, true] {
+            let v = format!(
+                "simulated W-12, {}, {} arrivals",
+                match kind {
+                    Kind::Blocking => "1 ms blocking handlers",
+                    Kind::Cpu => "100 us CPU handlers",
+                },
+                if poisson { "Poisson" } else { "paced" }
+            );
+            let runs = if poisson { seeds } else { 1 };
+            // Each periodic law at two sampling intervals; the fixed and
+            // elastic references have no interval.
+            let mut cases: Vec<(Law, Option<u64>)> = Vec::new();
+            for law in sim_controller::laws(kind) {
+                if matches!(law, Law::Elastic { .. }) {
+                    cases.push((law, None));
+                } else {
+                    for ms in [5u64, 50] {
+                        cases.push((law, Some(ms)));
+                    }
+                }
+            }
+            cases.extend(
+                sim_controller::fixed_grid(kind)
+                    .iter()
+                    .map(|&n| (Law::Fixed(n), None)),
+            );
+            for (law, interval_ms) in cases {
+                let name = match interval_ms {
+                    Some(ms) => format!("{} @{ms}ms", law.name()),
+                    None => law.name(),
+                };
+                if !o.wants(&name) {
+                    continue;
+                }
+                let mut act = Actuator::default_for(kind);
+                if let Some(ms) = interval_ms {
+                    act.interval_ns = ms * 1_000_000;
+                }
+                let res: Vec<_> = (1..=runs)
+                    .map(|seed| {
+                        let sc = Scenario::w12(kind, o.quick, poisson, seed);
+                        sim_controller::run(&sc, law, act)
+                    })
+                    .collect();
+                let label: &'static str = Box::leak(format!("sim {name}").into_boxed_str());
+                let metrics: [(&str, &str, Vec<f64>); 6] = [
+                    (
+                        "jobs simulated",
+                        "",
+                        res.iter().map(|x| x.jobs as f64).collect(),
+                    ),
+                    (
+                        "p99 latency during the step",
+                        "ms",
+                        res.iter().map(|x| x.step_p99_ns as f64 / 1e6).collect(),
+                    ),
+                    (
+                        "time to settle",
+                        "s",
+                        res.iter().map(|x| x.settle_s).collect(),
+                    ),
+                    (
+                        "time to retire extra threads",
+                        "s",
+                        res.iter().filter_map(|x| x.retire_s).collect(),
+                    ),
+                    (
+                        "worker-count reversals",
+                        "",
+                        res.iter().map(|x| x.reversals as f64).collect(),
+                    ),
+                    (
+                        "peak workers (CPU jobs at once)",
+                        "",
+                        res.iter()
+                            .map(|x| match kind {
+                                Kind::Blocking => x.peak_workers as f64,
+                                Kind::Cpu => x.peak_cpu_jobs as f64,
+                            })
+                            .collect(),
+                    ),
+                ];
+                for (metric, unit, xs) in metrics {
+                    if xs.is_empty() {
+                        r.push(Row::missing("I-21", v.clone(), label, 0, metric).info());
+                    } else {
+                        r.push(
+                            Row::summary("I-21", v.clone(), label, 0, metric, unit, false, &xs)
+                                .info(),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Experiment I-28 (dev/RESEARCH.md): CRC-32C per record size, the
