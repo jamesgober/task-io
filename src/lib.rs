@@ -33,6 +33,7 @@ mod error;
 mod job;
 mod queue;
 mod retry;
+pub mod store;
 
 pub use error::{
     BuildError, CancelError, CronError, Error, LeaseError, RegisterError, ReplayError,
