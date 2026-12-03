@@ -27,6 +27,11 @@
   cells hold jobs as atomic words, so the job path needs no `unsafe`
   (PLAN D-037). loom models check every interleaving within their bound (CI
   runs them), and a property test checks it against a bounded FIFO model.
+- The timer wheel (internal), for delayed jobs and retries: 6 levels of 64
+  slots, lazy cancellation, an exact next deadline so the timer thread never
+  wakes for nothing, far timers kept in order, and bounded memory under
+  insert-and-cancel churn (RESEARCH I-07). Checked against a sorted model by
+  seeded tests and a property test.
 
 ---
 
