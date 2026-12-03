@@ -62,7 +62,7 @@ Every step is bounded. A token mismatch at `complete`, `retry`, or `dead_letter`
 ## 3. Job slots and lanes
 
 - A job lives in a fixed **slot**: a header (the 16-byte id, attempt, lane, flags: 24 bytes) and inline payload; larger payloads are stored out of line and the slot holds a pointer. With 64 inline bytes a slot is 88 bytes; with 56 it stays at the 80 that I-36 measured. Which one is decided by measurement *(pending I-36)*.
-- Each lane is a bounded ring of slot indexes (a Vyukov MPMC ring), cache-line padded head and tail *(pending I-01, I-03)*.
+- Each lane is a bounded ring (Vyukov's MPMC protocol), cache-line padded head and tail *(pending I-01, I-03)*. Its cells hold the job itself as `AtomicU64` words (I-48, D-037), so pushing and popping a job is safe Rust with no `unsafe`.
 - Submitters do not all write one ring tail: the lane's slots are split into per-submitter rings that workers drain in place, so no job waits on a flush. The quick `proto-shards` pass ran 32 submitters 6.1x faster than crossbeam-pool; the shard count and the ordering cost are still to be measured *(pending I-35, RESEARCH section 6)*.
 - With one lane (the default), workers read it directly: no DRR state, no branch on the hot path (the library plan 4.3). With several, DRR picks the next lane by weight and deficit; aging lifts a job that waited past its bound.
 
@@ -227,6 +227,8 @@ Every implementation, task-io's own and every adapter's, must also hold to these
 `unsafe` lives only in `queue/` and `sys/` (DIRECTIVES section 2). Everything `std` already does safely is taken from `std`: flushing (`File::sync_data`), killing a child (`Child::kill`), the CPU count under cgroup quotas and affinity (`available_parallelism`), and raw thread and process handles (`AsRawHandle`, `JoinHandleExt::as_pthread_t`). This table is the complete planned list; anything added later is added here first, with its test.
 
 ### 11.1 `queue/`
+
+**Superseded by I-48 (D-037): the job path needs no `unsafe`.** task-io's jobs are plain data, so a ring cell holds its job as `AtomicU64` words written with relaxed stores and published by the cell's sequence number; reading and writing them needs no raw pointer and no `UnsafeCell`. Measured: about 0.4 to 0.6 ns more per job on one uncontended thread (10.34 against 9.91 ns on Linux, 10.38 against 9.79 ns on Windows), nothing measurable under contention. The rows below are what an `UnsafeCell` design would have needed; they stay as the record of what was avoided, and are needed again only if a later measurement brings an `unsafe` cell back. The ring's protocol still has its loom model (`compare/models/tests/ring.rs`, extended to the word cells with task-io's own `queue/`).
 
 | Id | Operation | Invariant | How the code establishes it | Proof |
 |---|---|---|---|---|
