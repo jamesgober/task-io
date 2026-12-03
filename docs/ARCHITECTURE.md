@@ -141,6 +141,8 @@ Transitions reach a store in batches through `apply` (so a durable store flushes
 | `dead_letter(id, token, reason)` | moved to the DLQ with every reason |
 | `expire(id, token)` | lease expired: back to pending (controller repair) |
 | `recover()` | after a restart: every non-terminal job, leased ones returned to pending |
+| `dead(after, limit)` | dead-lettered jobs, oldest first, for the DLQ's listing |
+| `replay(id, new_id)` / `discard(id)` | a dead job back to pending as a fresh job (its history kept), or removed |
 
 Every implementation, task-io's own and every adapter's, must also hold to these, and the contract tests check each one *(I-39, I-40)*:
 
@@ -152,6 +154,7 @@ Every implementation, task-io's own and every adapter's, must also hold to these
 - **An attempt is counted when the job is leased**, not when its handler returns. A job whose handler crashes the process, or hangs until its lease expires, still uses up attempts and reaches the DLQ instead of being retried forever.
 - **Times in the store are wall-clock milliseconds since the Unix epoch** (`u64`), so they survive a restart. Lease expiry inside a running pool is judged on the monotonic clock; after a restart every lease is expired by definition (`recover()` returns leased jobs to pending).
 - **Limits are checked before anything is committed**: a `put` past the store's job limit returns `Full`, and a record past its size limit is refused before it is allocated.
+- **Every call is bounded and may be retried.** A store enforces its own `call_timeout` and says whether a failure is transient (`Unavailable`, `Timeout`) or permanent. task-io retries transient failures with backoff; a batch sent twice must change nothing the second time (`Put` keyed by job id, everything else checked against the token). This is what lets a remote or replicated backend drop into the same seam as the memory store.
 
 ### 8.2 The durable log format *(pending I-11, I-18)*
 
@@ -159,7 +162,7 @@ Every implementation, task-io's own and every adapter's, must also hold to these
 - Each record:
 
   ```
-  | u32 length | u32 CRC-32C of (type .. payload) | u8 type | u64 job id | u64 token | ... fields | payload |
+  | u32 length | u32 CRC-32C of (type .. payload) | u8 type | 16-byte job id | u64 token | ... fields | payload |
   ```
 
   Types: `Put`, `Lease`, `Complete`, `Retry`, `DeadLetter`, `Expire`, `Checkpoint`.
@@ -189,13 +192,16 @@ Every implementation, task-io's own and every adapter's, must also hold to these
 | C-11 corruption (durable stores) | hostile bytes never become jobs | random bit flips, truncations, and appended garbage in the store's files; `recover()` reports each damaged record, never panics, never returns a damaged job as valid, and keeps every undamaged one |
 | C-12 dedupe window across restart (durable stores) | a key stays refused inside its window after a crash | put with a key, crash, recover, put the key again inside the window: `Duplicate`; after the window: `Applied` |
 | C-13 group commit (durable stores) | a batch costs one flush | `apply` with 1,000 transitions issues one flush (counted through the store's flush hook) and acknowledges all of them |
+| C-14 retry safety | a batch sent twice changes nothing the second time | random batches applied, then applied again; the second application returns `Duplicate` for each `Put` and `Stale` or `NotFound` for the rest, and every record compares equal to the reference after the first |
+| C-15 dead-letter listing | the DLQ can be read in pages and replayed | dead-letter 10,000 jobs; `dead` in pages of 7 returns each exactly once, oldest first; `Replay` makes a pending job with a new id and the old history, `Discard` removes it, and both are refused for a job not in the DLQ |
+| C-16 bounded calls (adapters with I/O) | a store never blocks task-io without a bound | the adapter's own test double delays its backend past `call_timeout`; every call returns `Timeout` within twice the timeout, and `is_transient` is true |
 
 ## 9. Shutdown
 
 1. Stop admission (`SubmitError::ShuttingDown`).
 2. Stop the timer and the controller.
-3. Let running handlers finish until the deadline.
-4. Return every unstarted and leased-but-not-started job to pending in the store.
+3. Drain: workers keep running jobs that are already due, in lane order, until none is left or the deadline passes; running handlers finish until the deadline.
+4. Return every job not started by the deadline, and every delayed job not yet due, to pending in the store; list them in the report (with the memory store they end with the pool).
 5. Join workers; report handlers still running at the deadline as abandoned (their results will be fenced off).
 6. Flush and close the durable log.
 

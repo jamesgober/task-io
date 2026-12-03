@@ -2,11 +2,14 @@
 
 > Reference for every public item in `task-io`, with examples.
 > **Status: draft for the `0.2.0` design lock, not yet approved.** Nothing below is implemented yet; `VERSION` is the only public item in `0.1.0`. Items marked *(pending I-xx)* wait on the experiment named in [`../dev/RESEARCH.md`](../dev/RESEARCH.md); defaults are proposals until the experiments confirm them. The design lock is approved by James (ROADMAP v0.2.0, step 4).
+>
+> **Revision of 2026-12-02:** ordered by what the first consumers need first. [What `0.3.0` ships](#what-030-ships) lists the local pipeline that is locked for `0.3.0`; the `Store` seam is shaped for remote and distributed backends (fallible calls, owned values, opaque ids, bounded calls); durability follows in `0.4.0`. Changes from the first draft: `shutdown` drains before it hands jobs back, `JobId` is an opaque 128-bit id, `RetryPolicy` is spelled out, cron ticks are deduplicated across nodes, `StoreError` separates transient from permanent failures, and the `Store` trait gains the dead-letter calls.
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>.</sub>
 
 ## Table of contents
 
+- [What `0.3.0` ships](#what-030-ships)
 - [Tier 1: the defaults](#tier-1-the-defaults)
 - [`Pool`](#pool)
 - [Handlers, `Job`, and `Fail`](#handlers-job-and-fail)
@@ -19,6 +22,24 @@
 - [Defaults and their reasons](#defaults-and-their-reasons)
 - [What each seam gives spawn-io and adapters](#what-each-seam-gives-spawn-io-and-adapters)
 - [`VERSION`](#version)
+
+---
+
+## What `0.3.0` ships
+
+The local pipeline, in memory, is what `0.3.0` locks; every item below is in it unless its row says otherwise.
+
+| Area | Items | In |
+|---|---|---|
+| Pool | `Pool::new`, `Pool::builder`, `register`, `shutdown` (drains), `health` | 0.3.0 |
+| Submitting | `submit`, `try_submit`, `submit_after`, `submit_at`, `job` (`JobBuilder`: lane, key, deadline, attempts), `cancel` | 0.3.0 |
+| Schedules | `cron`, `unschedule` | 0.3.0 |
+| Failures | `Fail::retry`, `Fail::retry_after`, `Fail::permanent`, `RetryPolicy`, retry budgets, circuit breakers, `Dlq` | 0.3.0 |
+| Idempotency | `JobBuilder::key`, `Builder::dedupe_window` | 0.3.0 |
+| Seams | `Store` with the memory store and the conformance suite, `EventSink` | 0.3.0 |
+| Durability | `Builder::durable`, `Sealer` | 0.4.0 |
+| Isolation, async | `register_isolated`, `worker_main`, `Executor` | 0.5.0 |
+| Distribution | `Transport`, `Membership` | 0.6.0 |
 
 ---
 
@@ -89,16 +110,31 @@ impl Pool {
 | `try_submit` | As `submit`, but never waits: `SubmitError::Full` at once. |
 | `submit_after` / `submit_at` | Delayed jobs. Never run early. `submit_at` takes wall-clock time; a time in the past runs now. |
 | `job` | The Tier 2 builder for one job (lane, key, deadline, tenant, attempts). |
-| `cron` | Runs `name` on a schedule. Five fields (minute, hour, day of month, month, day of week) or six with seconds first. Evaluated in UTC. A day-of-month and day-of-week both set means either matches (Vixie rule). An expression that can never fire is refused. |
+| `cron` | Runs `name` on a schedule. Five fields (minute, hour, day of month, month, day of week) or six with seconds first. Evaluated in UTC. A day-of-month and day-of-week both set means either matches (Vixie rule). An expression that can never fire is refused. Each tick is submitted with an idempotency key made of the handler name, the expression, a hash of the payload, and the tick's time, so several pools sharing one store, each with the same schedule registered, run each tick once. A tick missed while no pool ran is not replayed; the next one runs. |
 | `cancel` | Cancels a job that has not started. A job that already started is not interrupted; the result says which (`Cancelled::NotStarted`, `Cancelled::AlreadyRunning`, `Cancelled::AlreadyDone`). |
 | `health` | A snapshot of the pool, lanes, workers, and controller. Never blocks the job path. |
-| `shutdown` | Stops accepting jobs, lets running handlers finish until `deadline`, hands every unstarted job back to the store, joins every worker, and reports what happened. A handler still running at the deadline is reported as abandoned (its result will be fenced off). Calling it from inside a handler returns `ShutdownError::FromHandler`. |
+| `shutdown` | Stops accepting jobs, then drains: workers keep running jobs that are already due, in lane order, until none is left or `deadline` passes. Jobs not started by then (and delayed jobs not yet due) go back to the store, which for the memory store means they end with the pool; the report lists them, so a caller can keep them. Joins every worker. A handler still running at the deadline is reported as abandoned (its result will be fenced off). Calling it from inside a handler returns `ShutdownError::FromHandler`. |
 
 ```rust
-pub struct JobId(/* u64, never reused within a store */);
-pub struct ScheduleId(/* u64 */);
+pub struct JobId(/* 16 bytes, opaque */);
+pub struct ScheduleId(/* u64, local to the pool */);
 pub enum Cancelled { NotStarted, AlreadyRunning, AlreadyDone }
+
+impl JobId {
+    pub fn to_bytes(self) -> [u8; 16];
+    pub fn from_bytes(b: [u8; 16]) -> JobId;
+}
+impl std::fmt::Display for JobId { /* 32 lowercase hex digits */ }
+impl std::str::FromStr for JobId { /* the same 32 digits */ }
+
+pub struct ShutdownReport {
+    pub ran: u64,                 // jobs run while draining
+    pub returned: Vec<JobId>,     // not started by the deadline, handed back to the store
+    pub abandoned: Vec<JobId>,    // still running at the deadline; results fenced off
+}
 ```
+
+A `JobId` is opaque: compare it, store it, print it, parse it back, and nothing else. task-io makes it without asking anyone: the first 8 bytes are the creation time in milliseconds and a per-millisecond counter (so ids sort by creation within a pool), the last 8 are a random value chosen when the pool starts (from the standard library's hasher keys, no dependency), so pools on many nodes writing to one store do not collide in practice. Stores keep the 16 bytes as they are. Cost: 8 bytes more per job than a `u64` id, in the job slot and in every durable record.
 
 ### `worker_main`
 
@@ -194,8 +230,21 @@ impl Builder {
     pub fn build(self) -> Result<Pool, BuildError>;
 }
 
-pub struct RetryPolicy { /* max attempts, base and max backoff, budget share */ }
+pub struct RetryPolicy {
+    pub max_attempts: u32,     // including the first run; then the DLQ
+    pub base: Duration,        // first backoff
+    pub max: Duration,         // cap on any one backoff
+    pub budget: f64,           // retries allowed as a share of the handler's recent attempts
+}
+
+impl RetryPolicy {
+    pub const DEFAULT: RetryPolicy;              // 10 attempts, 100 ms doubling to 1 h, budget 0.1
+    pub fn never() -> RetryPolicy;               // one attempt, then the DLQ
+    pub fn backoff(&self, attempt: u32) -> Duration; // the upper bound before jitter, for docs and tests
+}
 ```
+
+The wait before attempt `n + 1` is a uniform random time between 0 and `min(max, base * 2^(n - 1))` (full jitter), so a burst of failures does not come back as a burst. `Fail::retry_after(reason, d)` waits `d` instead, within `max`. When retries pass the budget the job is not retried at once: it waits its full backoff, so a failing downstream sees at most the budget's share of extra traffic. `build` refuses `max_attempts` of 0, `base` of 0, `base` above `max`, and a budget outside 0 to 1.
 
 `build` checks every value and returns a `BuildError` naming the bad one (a floor above the cap, a weight of zero, a lane capacity of zero, an unwritable durable directory). Nothing is checked later on the job path.
 
@@ -275,7 +324,7 @@ Every error type is `#[non_exhaustive]`, implements `std::error::Error`, and nam
 | `ReplayError` | `NotInDlq`, `Store(StoreError)` |
 | `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }`, `LaneCapacity`, `PayloadLimit`, `Durable(std::io::Error)` |
 | `ShutdownError` | `FromHandler`, `Store(StoreError)` |
-| `StoreError` | `Io(std::io::Error)`, `Corrupt { at }`, `Full`, `Sealer(String)` |
+| `StoreError` | `Unavailable { retry_after: Option<Duration> }` (transient: a network error, a failover, a rate limit; task-io retries the call with backoff and full jitter), `Timeout` (the call passed the store's `call_timeout`; also transient), `Io(std::io::Error)`, `Corrupt { at }`, `Full`, `Sealer(String)`, `Other(Box<dyn std::error::Error + Send + Sync>)` (backend-specific, treated as permanent). `StoreError::is_transient()` says which kind it is. |
 
 ---
 
@@ -286,18 +335,29 @@ Traits for crate authors. task-io depends on none of their implementations (PLAN
 ```rust
 // Draft for the design lock: the contract and its conformance suite are in
 // ARCHITECTURE.md sections 8.1 and 8.3.
+// Shaped for remote and distributed backends as well as in-process ones:
+// every call can fail, every value crosses as owned data (records, outcomes,
+// and leased jobs are written into the caller's vectors), ids and tokens
+// are opaque, lanes are named, and every call returns within the store's
+// own `call_timeout`.
 pub trait Store: Send + Sync + 'static {
     /// Applies a batch of transitions in order and returns once every one is
     /// applied (memory) or on stable storage (durable). One outcome per
     /// transition; an `Err` means the store itself failed and none of the
-    /// batch can be assumed applied.
+    /// batch can be assumed applied (a retry of the same batch must be safe:
+    /// `Put` is keyed by its id, and the token checks make the rest
+    /// idempotent).
     fn apply(&self, batch: &[Transition], outcomes: &mut Vec<Outcome>) -> Result<(), StoreError>;
     /// Moves up to `max` due, pending jobs of `lane` to leased, each with a
     /// fresh token, and counts the attempt (one step per job).
-    fn lease(&self, lane: LaneId, now_ms: u64, max: usize, out: &mut Vec<Leased>) -> Result<(), StoreError>;
+    fn lease(&self, lane: &str, now_ms: u64, max: usize, out: &mut Vec<Leased>) -> Result<(), StoreError>;
     /// After a restart: every non-terminal job, leased ones back to pending.
     fn recover(&self, each: &mut dyn FnMut(JobRecord)) -> Result<RecoveryReport, StoreError>;
-    /// The limits this store enforces (jobs, record size, dedupe window).
+    /// Dead-lettered jobs after `after` (exclusive), oldest first, up to
+    /// `limit`, for `Dlq::list`.
+    fn dead(&self, after: Option<JobId>, limit: usize, out: &mut Vec<DeadJob>) -> Result<(), StoreError>;
+    /// The limits this store enforces (jobs, record size, dedupe window,
+    /// call timeout).
     fn limits(&self) -> StoreLimits;
 }
 
@@ -309,7 +369,23 @@ pub enum Transition {
     DeadLetter { id: JobId, token: Token, reason: Reason },
     Expire { id: JobId, token: Token },                        // controller repair: back to pending
     Cancel { id: JobId },
+    Replay { id: JobId, new_id: JobId },                       // DLQ: a fresh pending job, history kept
+    Discard { id: JobId },                                     // DLQ: removed
 }
+
+pub struct JobRecord {
+    pub id: JobId,
+    pub handler: String,
+    pub lane: String,
+    pub key: Option<Vec<u8>>,
+    pub payload: Vec<u8>,
+    pub due_ms: u64,              // wall-clock ms since the Unix epoch; 0 = now
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub tenant: Option<String>,
+}
+
+pub struct Token(/* u64, opaque; only grows per store, across restarts */);
 
 #[non_exhaustive]
 pub enum Outcome { Applied, Stale, Duplicate { existing: JobId }, NotFound, Full, Illegal }
@@ -335,6 +411,14 @@ pub trait Membership: Send + Sync + 'static { /* 0.6.0 */ }
 
 Each trait ships with a conformance suite (`task_io::store::conformance`, and the same for the others) that an implementation must pass. The `Store` methods are specified with the durable log format in the design lock (ROADMAP step 4).
 
+What a store backend can count on, and what it must provide (the contract is in ARCHITECTURE 8.1):
+
+- **Calls are bounded.** A store enforces its own `call_timeout` on every I/O it makes and returns `Timeout` past it. task-io never waits on a store call without a bound: the controller treats a call running past twice the timeout as a stuck worker and replaces it.
+- **Transient failures are retried by task-io**, permanent ones are surfaced: a `submit` whose `Put` fails with a transient error is retried within the job's deadline, then returns `SubmitError::Store`; a worker whose `lease`, `Complete`, or `Retry` fails backs off and tries again, and never ends because of it.
+- **Retries are safe.** A batch that failed may be sent again: `Put` is keyed by the job's id (a second `Put` of the same id returns `Duplicate` naming it), and every other transition is checked against the job's current token, so applying one twice changes nothing.
+- **Nothing in a value points back into task-io.** Records, outcomes, leased jobs, and dead jobs are owned values; ids, tokens, and lane names are plain data a backend can store as bytes and strings.
+- **No store is special.** task-io's memory store, its durable log store, and every adapter (a database, a key-value service, another team's store) implement the same trait and pass the same conformance suite; no backend gets a dedicated path in task-io.
+
 ---
 
 ## Defaults and their reasons
@@ -356,7 +440,7 @@ Proposed; each is confirmed or changed by measurement in `0.2.0`.
 | dedupe window | 24 h, bounded entries | covers a day of client retries |
 | lease | 30 s, extendable | long enough for most handlers, short enough to repair a stuck one quickly |
 | DLQ | 1,048,576 entries | bounded; oldest go to the event sink first |
-| controller sampling | 10 ms while jobs run, parked when idle | fast reaction, zero idle wakeups (W-05) *(pending I-21)* |
+| controller sampling | 50 ms while jobs run, parked when idle | the I-21 simulation: 1 reversal per load step at 50 ms against 3 to 4.5 at 5 ms, with no queueing in either; zero idle wakeups (W-05) *(pending W-12 on R1)* |
 
 ---
 
