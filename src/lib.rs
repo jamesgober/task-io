@@ -33,6 +33,7 @@ mod error;
 mod job;
 mod queue;
 mod retry;
+pub mod store;
 mod time;
 
 pub use error::{

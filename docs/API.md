@@ -423,7 +423,22 @@ pub trait Transport: Send + Sync + 'static { /* 0.6.0 */ }
 pub trait Membership: Send + Sync + 'static { /* 0.6.0 */ }
 ```
 
-Each trait ships with a conformance suite (`task_io::store::conformance`, and the same for the others) that an implementation must pass. The `Store` methods are specified with the durable log format in the design lock (ROADMAP step 4).
+Each trait ships with a conformance suite that an implementation must pass. For stores:
+
+```rust
+pub mod store::conformance {
+    pub fn run<S: Store>(size: Size, seed: u64, make: &dyn Fn() -> S,
+                         make_limited: &dyn Fn(StoreLimits) -> S) -> Result<Report, Failure>;
+    pub struct Size { pub threads: usize, pub lease_jobs: usize, pub keys: usize,
+                      pub steps: usize, pub dead_jobs: usize }   // Size::FULL (ARCHITECTURE 8.3), Size::QUICK
+    pub struct Report { pub passed: Vec<&'static str> }
+    pub struct Failure { pub check: &'static str, pub detail: String, pub seed: Option<u64> }
+}
+
+pub struct ReferenceStore;   // the contract written out plainly behind one lock: the suite's oracle, and for tests
+```
+
+`run` never panics: it returns the first failing check with what went wrong and the seed that reproduces it. `ReferenceStore` is public so adapter authors can test against the contract; it takes one lock per call and is not meant for production. The pool does not route through any store by default (D-036): with no store configured, its own slots are the state. The `Store` methods are specified with the durable log format in the design lock (ROADMAP step 4).
 
 What a store backend can count on, and what it must provide (the contract is in ARCHITECTURE 8.1):
 
