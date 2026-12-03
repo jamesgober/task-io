@@ -1,4 +1,4 @@
-//! The reference model of the `Store` contract (ARCHITECTURE 8.1): every
+//! The reference store: the `Store` contract (ARCHITECTURE 8.1) with every
 //! rule written as plainly as it can be, behind one lock. It is the oracle
 //! the conformance suite compares every store against, not the store the
 //! pool uses on its job path (that one takes no lock, D-035).
@@ -53,23 +53,27 @@ struct Inner {
     next_seq: u64,
 }
 
-/// The reference store: one lock, every rule spelled out.
+/// The reference store: every rule of the contract spelled out behind one
+/// lock. The conformance suite checks other stores against it, and adapter
+/// authors can test with it; it is not meant for production (one lock on
+/// every call), and the pool does not use it on its job path.
+///
+/// ```
+/// use task_io::store::{ReferenceStore, Store, StoreLimits};
+///
+/// let s = ReferenceStore::new(StoreLimits::DEFAULT);
+/// assert_eq!(s.limits(), StoreLimits::DEFAULT);
+/// ```
 #[derive(Debug)]
-pub(crate) struct ModelStore {
+pub struct ReferenceStore {
     inner: Mutex<Inner>,
     limits: StoreLimits,
 }
 
-impl ModelStore {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the conformance suite, which lands in a later change, uses it"
-        )
-    )]
-    pub(crate) fn new(limits: StoreLimits) -> ModelStore {
-        ModelStore {
+impl ReferenceStore {
+    /// An empty store with these limits.
+    pub fn new(limits: StoreLimits) -> ReferenceStore {
+        ReferenceStore {
             inner: Mutex::new(Inner {
                 next_token: 1,
                 ..Inner::default()
@@ -447,7 +451,7 @@ impl Inner {
     }
 }
 
-impl Store for ModelStore {
+impl Store for ReferenceStore {
     fn apply(
         &self,
         now_ms: u64,
@@ -597,11 +601,11 @@ mod tests {
         JobRecord::new(id(n), "h", "default", vec![n])
     }
 
-    fn store() -> ModelStore {
-        ModelStore::new(StoreLimits::DEFAULT)
+    fn store() -> ReferenceStore {
+        ReferenceStore::new(StoreLimits::DEFAULT)
     }
 
-    fn apply(s: &ModelStore, now: u64, batch: &[Transition]) -> Vec<Outcome> {
+    fn apply(s: &ReferenceStore, now: u64, batch: &[Transition]) -> Vec<Outcome> {
         let mut out = Vec::new();
         s.apply(now, batch, &mut out).unwrap();
         out
@@ -614,7 +618,7 @@ mod tests {
         }
     }
 
-    fn lease(s: &ModelStore, now: u64, owner: Owner) -> Vec<Leased> {
+    fn lease(s: &ReferenceStore, now: u64, owner: Owner) -> Vec<Leased> {
         let mut out = Vec::new();
         s.lease("default", now, 100, owner, now + 1_000, &mut out)
             .unwrap();
@@ -740,7 +744,7 @@ mod tests {
             dedupe_window: Duration::from_millis(100),
             ..StoreLimits::DEFAULT
         };
-        let s = ModelStore::new(limits);
+        let s = ReferenceStore::new(limits);
         let mut a = rec(1);
         a.key = Some(b"k".to_vec());
         let mut b = rec(2);
@@ -931,7 +935,7 @@ mod tests {
             max_record_bytes: 16,
             ..StoreLimits::DEFAULT
         };
-        let s = ModelStore::new(limits);
+        let s = ReferenceStore::new(limits);
         let mut big = rec(1);
         big.payload = vec![0; 64];
         assert_eq!(apply(&s, 0, &[put(big)]), [Outcome::Illegal]);

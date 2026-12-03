@@ -5,10 +5,13 @@
 //! Every call can fail, every value crosses as owned data, ids, tokens, and
 //! owners are opaque, lanes are named, and every call returns within the
 //! store's own `call_timeout`. The contract each implementation keeps is in
-//! ARCHITECTURE 8.1; the conformance suite that checks it follows in a later
-//! change.
+//! ARCHITECTURE 8.1, and [`conformance`] checks it; [`ReferenceStore`] is
+//! the contract written out plainly, for tests and as the suite's oracle.
 
+pub mod conformance;
 mod model;
+
+pub use model::ReferenceStore;
 
 use std::time::Duration;
 

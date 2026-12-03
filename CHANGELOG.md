@@ -25,8 +25,12 @@
   jitter.
 - `task_io::store`: the `Store` trait and its types (`Transition`, `Outcome`,
   `JobRecord`, `Grant`, `Owner`, `Token`, `Leased`, `DeadJob`, `StoreLimits`),
-  shaped for in-process, durable, remote, and shared backends, and the
-  reference model the conformance suite will check every store against.
+  shaped for in-process, durable, remote, and shared backends, and
+  `ReferenceStore`, the contract written out plainly behind one lock, for
+  tests and as the oracle.
+- `task_io::store::conformance`: the store conformance suite (C-1 to C-8,
+  C-14, C-15, C-17), returning the failing check and its seed instead of
+  panicking; a store with no token fencing fails it.
 
 ---
 
