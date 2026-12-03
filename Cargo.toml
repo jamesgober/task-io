@@ -25,7 +25,7 @@ keywords = ["jobs", "queue", "scheduler", "workers", "task"]
 categories = ["concurrency"]
 
 # Links
-homepage      = "https://github.com/jamesgober/task-io"
+homepage      = "https://github.com/jamesgober/task-io#readme"
 repository    = "https://github.com/jamesgober/task-io"
 documentation = "https://docs.rs/task-io"
 
