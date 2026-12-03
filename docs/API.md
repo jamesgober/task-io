@@ -125,7 +125,7 @@ impl JobId {
     pub fn from_bytes(b: [u8; 16]) -> JobId;
 }
 impl std::fmt::Display for JobId { /* 32 lowercase hex digits */ }
-impl std::str::FromStr for JobId { /* the same 32 digits */ }
+impl std::str::FromStr for JobId { /* the same 32 digits; ParseJobIdError otherwise */ }
 
 pub struct ShutdownReport {
     pub ran: u64,                 // jobs run while draining
@@ -169,6 +169,9 @@ impl Fail {
     pub fn retry(reason: impl std::fmt::Display) -> Fail;
     pub fn retry_after(reason: impl std::fmt::Display, delay: Duration) -> Fail;
     pub fn permanent(reason: impl std::fmt::Display) -> Fail;
+    pub fn is_permanent(&self) -> bool;
+    pub fn delay(&self) -> Option<Duration>;   // the delay `retry_after` asked for
+    pub fn reason(&self) -> &str;              // at most 1 KiB
 }
 ```
 
@@ -316,13 +319,13 @@ Every error type is `#[non_exhaustive]`, implements `std::error::Error`, and nam
 | Type | Variants (draft) |
 |---|---|
 | `Error` | `Build(BuildError)`, `Register(RegisterError)`, `Submit(SubmitError)`, `Shutdown(ShutdownError)`, `Os(std::io::Error)` |
-| `SubmitError` | `Full { lane }` (wait and retry, or raise `lane_capacity`), `TooLarge { size, limit }`, `UnknownHandler { name }`, `Duplicate { key }`, `Quota { tenant }`, `ShuttingDown`, `Store(StoreError)` |
+| `SubmitError` | `Full { lane }` (wait and retry, or raise `lane_capacity`), `TooLarge { size, limit }`, `UnknownHandler { name }`, `Duplicate { existing }` (the job holding the key; the key itself is not echoed back, since it can be sensitive), `Quota { tenant }`, `ShuttingDown`, `Store(StoreError)` |
 | `RegisterError` | `AlreadyRegistered { name }`, `InvalidName { name }`, `IsolationUnavailable` |
 | `CronError` | `Parse { at, reason }`, `NeverFires`, `UnknownSchedule` |
 | `CancelError` | `UnknownJob`, `Store(StoreError)` |
 | `LeaseError` | `Expired` (the job was handed to another worker; stop and return) |
 | `ReplayError` | `NotInDlq`, `Store(StoreError)` |
-| `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }`, `LaneCapacity`, `PayloadLimit`, `Durable(std::io::Error)` |
+| `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }`, `LaneCapacity`, `PayloadLimit`, `Retries { reason }`, `Durable(std::io::Error)` |
 | `ShutdownError` | `FromHandler`, `Store(StoreError)` |
 | `StoreError` | `Unavailable { retry_after: Option<Duration> }` (transient: a network error, a failover, a rate limit; task-io retries the call with backoff and full jitter), `Timeout` (the call passed the store's `call_timeout`; also transient), `Io(std::io::Error)`, `Corrupt { at }`, `Full`, `Sealer(String)`, `Other(Box<dyn std::error::Error + Send + Sync>)` (backend-specific, treated as permanent). `StoreError::is_transient()` says which kind it is. |
 

@@ -50,6 +50,23 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
 
+  miri:
+    name: Miri (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+      # Every library test under Miri (DIRECTIVES section 2): undefined
+      # behavior in any `unsafe` block fails the build. The conformance suite
+      # runs at its quick size here (a debug build).
+      - name: Miri
+        run: |
+          cargo miri setup
+          cargo miri test --lib
+
   security:
     name: Security (audit + deny)
     runs-on: ubuntu-latest

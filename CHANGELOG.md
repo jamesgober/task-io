@@ -11,6 +11,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Error types for the `0.3.0` pipeline: `Error`, `SubmitError`, `RegisterError`,
+  `CronError`, `CancelError`, `LeaseError`, `ReplayError`, `BuildError`,
+  `ShutdownError`, and `StoreError` (with `is_transient`, so a remote store's
+  network failures are retried and its permanent ones surfaced). Every one is
+  `#[non_exhaustive]`, keeps its cause as the source, and says what to do.
+- `JobId`: an opaque 16-byte id made without a clock read or a shared write
+  per job, printable and parseable as 32 hexadecimal digits.
+- `Fail` (`retry`, `retry_after`, `permanent`), with reasons kept to 1 KiB.
+- `RetryPolicy`: attempts, base and maximum backoff, retry budget, and full
+  jitter.
+
 ---
 
 ## [0.1.0] - 2026-10-13

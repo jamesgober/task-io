@@ -18,16 +18,27 @@
 //!
 //! ## Status
 //!
-//! Scaffold. The design is written down in `dev/PLAN.md`, the performance
-//! contract in `dev/BENCHMARKS.md`, and the milestone schedule in
-//! `dev/ROADMAP.md` (all in the
-//! [repository](https://github.com/jamesgober/task-io)); the public API
-//! begins with `0.2.0`.
+//! In development toward `0.3.0`, the local pipeline. The design is written
+//! down in `dev/PLAN.md`, the API in `docs/API.md`, the performance contract
+//! in `dev/BENCHMARKS.md`, and the milestone schedule in `dev/ROADMAP.md`
+//! (all in the [repository](https://github.com/jamesgober/task-io)). So far:
+//! the error types, [`JobId`], [`Fail`], and [`RetryPolicy`].
 
 #![doc(html_root_url = "https://docs.rs/task-io")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+mod error;
+mod job;
+mod retry;
+
+pub use error::{
+    BuildError, CancelError, CronError, Error, LeaseError, RegisterError, ReplayError,
+    ShutdownError, StoreError, SubmitError,
+};
+pub use job::{Fail, JobId, ParseJobIdError};
+pub use retry::RetryPolicy;
 
 /// Crate version string, populated by Cargo at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
