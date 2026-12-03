@@ -44,6 +44,17 @@
   wakes for nothing, far timers kept in order, and bounded memory under
   insert-and-cancel churn (RESEARCH I-07). Checked against a sorted model by
   seeded tests and a property test.
+- The first slice of the pool: `Pool` (`new`, `builder`, `register`,
+  `submit`, `try_submit`, `dlq`, `shutdown`), `Builder` (`workers`,
+  `lane_capacity`, `payload_limit`, `retries`, `build`), `Job` (`id`,
+  `name`, `payload`, `attempt`, `lane`, `submit`), `Dlq` (`len`,
+  `is_empty`, `list`, `replay`, `discard`), and `ShutdownReport`. One lane,
+  a fixed worker count, payloads up to 64 bytes inline with no allocation,
+  retries with backoff and full jitter, a bounded dead-letter queue with
+  every attempt's reason, handler panics caught and retried, and shutdown
+  that drains and reports returned and abandoned jobs (PLAN D-039).
+- `RegisterError::TooMany`, `BuildError::Threads`, and
+  `ReplayError::Submit`.
 
 ---
 

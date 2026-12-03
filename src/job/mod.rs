@@ -5,4 +5,5 @@ mod fail;
 mod id;
 
 pub use fail::Fail;
+pub(crate) use id::{IdGen, random_u64};
 pub use id::{JobId, ParseJobIdError};

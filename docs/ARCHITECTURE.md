@@ -210,10 +210,10 @@ Every implementation, task-io's own and every adapter's, must also hold to these
 ## 9. Shutdown
 
 1. Stop admission (`SubmitError::ShuttingDown`).
-2. Stop the timer and the controller.
+2. Stop the controller. The timer keeps moving retries that fall due to the ring while workers drain, and stops with them.
 3. Drain: workers keep running jobs that are already due, in lane order, until none is left or the deadline passes; running handlers finish until the deadline.
 4. Return every job not started by the deadline, and every delayed job not yet due, to pending in the store; list them in the report (with the memory store they end with the pool).
-5. Join workers; report handlers still running at the deadline as abandoned (their results will be fenced off).
+5. Join workers; report handlers still running at the deadline as abandoned (their results will be fenced off). Each worker has a state word (idle, busy, fenced) on its own cache line: a worker starts a job with a compare-and-swap from idle to busy and ends it with one back. At the deadline shutdown swaps every worker to fenced: a busy one's job is reported abandoned and its result dropped when its handler returns; an idle one can no longer start a job, and one it already popped goes to the report as returned. So no job starts after the deadline, and none is lost between the ring and the report (D-039).
 6. Flush and close the durable log.
 
 ## 10. Isolated workers

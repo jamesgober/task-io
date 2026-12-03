@@ -48,8 +48,8 @@ Exit: competitor baselines measured and committed, so every target in BENCHMARKS
 
 ## v0.3.0 - Local pipeline
 Exit: W, D, R, and K benchmarks pass the gate on R1 and R2 (W-12, W-13, W-14 included); every job, worker, controller, lane, time, failure, idempotency, lease, and shutdown invariant in DIRECTIVES section 4 has a passing test; loom and Miri clean; 10,000 simulation seeds pass per CI run, including load and fault patterns; an example runs the web stack's first jobs (email with retries, cleanup, session-expiry sweep on cron).
-- [ ] Error types (`Error`, `SubmitError`, `Fail`, ...), `#[non_exhaustive]`, tested per variant.
-- [ ] Job, `JobId`, registry, payload with inline small payloads and the size limit.
+- [x] Error types (`Error`, `SubmitError`, `Fail`, ...), `#[non_exhaustive]`, tested per variant.
+- [x] Job, `JobId`, registry, payload with inline small payloads and the size limit.
 - [ ] `queue/`: lane rings, eventcount; loom models; property tests against a model.
 - [ ] Workers: placement by topology (`sys/` for Linux, Windows, macOS), batch dequeue, parking, health records (loom model of the read protocol).
 - [ ] Controller: signals (backlog, queue wait, rates, busy vs blocked from per-thread CPU time, slow-worker detection), scaling with hysteresis, cooldown, and rate cap, repair (slow, stuck, failing, dead), the zombie cap, events, idle parking, self-restart.
@@ -58,13 +58,13 @@ Exit: W, D, R, and K benchmarks pass the gate on R1 and R2 (W-12, W-13, W-14 inc
 - [ ] Back-pressure with a deadline.
 - [ ] Timer wheel for delayed jobs; cron parser (fuzz target first) and next-fire, with DST and leap-day tests.
 - [ ] Failure classification, retries with backoff and full jitter, retry budgets, circuit breakers.
-- [ ] DLQ with attempt history; inspection and replay.
+- [x] DLQ with attempt history; inspection and replay.
 - [ ] Idempotency keys and the dedupe window.
 - [ ] Leases and fencing tokens.
 - [ ] `Store` trait, the memory store, and the store conformance suite.
-- [ ] `EventSink`, job and worker events, per-worker counters, histograms.
+- [ ] `EventSink`, job and worker events, per-worker counters, histograms; a full DLQ hands its evicted oldest entry to the sink (PLAN 5.15; until then it is dropped, D-039).
 - [ ] `sim` feature: deterministic clock, interleaving, load patterns, store faults.
-- [ ] Shutdown with deadline.
+- [ ] Shutdown with deadline. (Done for the pool without a store, D-039; unstarted jobs go back to the store with the store integration.)
 - [ ] CI adds: Miri job (nightly), loom job, ThreadSanitizer and AddressSanitizer jobs (Linux nightly), benches compile and run in test mode, simulation seeds job, cron fuzz smoke run.
 - [ ] Examples `01_quick_start.rs` to at least `06_*.rs` (05 = the web stack's jobs, 06 = watching the controller react to a load step).
 - [ ] `docs/PERFORMANCE.md` and `docs/PLATFORM-NOTES.md` started.

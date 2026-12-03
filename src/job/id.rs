@@ -156,10 +156,6 @@ pub(crate) struct IdGen {
 }
 
 impl IdGen {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the pool, which lands in a later change")
-    )]
     pub(crate) fn new() -> IdGen {
         IdGen {
             instance: random_u64(),
@@ -167,10 +163,6 @@ impl IdGen {
     }
 
     /// A fresh id: no clock read, no shared write except once per block.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the pool, which lands in a later change")
-    )]
     pub(crate) fn next(&self) -> JobId {
         let hi = next_local();
         let mut b = [0u8; 16];

@@ -198,6 +198,12 @@ pub enum RegisterError {
     },
     /// Isolated workers are not available on this platform or build.
     IsolationUnavailable,
+    /// The pool holds as many handlers as it can (`limit`); names are looked
+    /// up without a lock in a table of fixed size (PLAN D-039).
+    TooMany {
+        /// The most handlers one pool holds.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for RegisterError {
@@ -214,6 +220,10 @@ impl fmt::Display for RegisterError {
             RegisterError::IsolationUnavailable => write!(
                 f,
                 "isolated workers are not available here; register the handler normally"
+            ),
+            RegisterError::TooMany { limit } => write!(
+                f,
+                "the pool already holds {limit} handlers, the most it takes; route several kinds of job through one handler"
             ),
         }
     }
@@ -336,6 +346,10 @@ pub enum ReplayError {
     NotInDlq,
     /// The store failed.
     Store(StoreError),
+    /// The job could not be submitted again (its lane is full, the pool is
+    /// shutting down, or its handler is gone); it stays in the dead-letter
+    /// queue.
+    Submit(SubmitError),
 }
 
 impl fmt::Display for ReplayError {
@@ -343,6 +357,10 @@ impl fmt::Display for ReplayError {
         match self {
             ReplayError::NotInDlq => write!(f, "the job is not in the dead-letter queue"),
             ReplayError::Store(e) => write!(f, "the store failed: {e}"),
+            ReplayError::Submit(e) => write!(
+                f,
+                "the job could not be submitted again and stays in the dead-letter queue: {e}"
+            ),
         }
     }
 }
@@ -351,6 +369,7 @@ impl std::error::Error for ReplayError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ReplayError::Store(e) => Some(e),
+            ReplayError::Submit(e) => Some(e),
             ReplayError::NotInDlq => None,
         }
     }
@@ -391,6 +410,8 @@ pub enum BuildError {
     },
     /// The durable directory cannot be used.
     Durable(std::io::Error),
+    /// The operating system refused to start a worker or timer thread.
+    Threads(std::io::Error),
 }
 
 impl fmt::Display for BuildError {
@@ -415,6 +436,10 @@ impl fmt::Display for BuildError {
             ),
             BuildError::Retries { reason } => write!(f, "retry policy refused: {reason}"),
             BuildError::Durable(e) => write!(f, "the durable directory cannot be used: {e}"),
+            BuildError::Threads(e) => write!(
+                f,
+                "the operating system refused to start a pool thread: {e}"
+            ),
         }
     }
 }
@@ -422,7 +447,7 @@ impl fmt::Display for BuildError {
 impl std::error::Error for BuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            BuildError::Durable(e) => Some(e),
+            BuildError::Durable(e) | BuildError::Threads(e) => Some(e),
             _ => None,
         }
     }
@@ -631,6 +656,11 @@ mod tests {
                 false,
             ),
             (
+                Box::new(RegisterError::TooMany { limit: 1024 }),
+                "1024 handlers",
+                false,
+            ),
+            (
                 Box::new(CronError::Parse { at: 1, reason: "r" }),
                 "byte 1",
                 false,
@@ -644,6 +674,11 @@ mod tests {
                 true,
             ),
             (Box::new(LeaseError::Expired), "lease moved", false),
+            (
+                Box::new(ReplayError::Submit(SubmitError::ShuttingDown)),
+                "stays in the dead-letter",
+                true,
+            ),
             (Box::new(ReplayError::NotInDlq), "dead-letter", false),
             (
                 Box::new(ReplayError::Store(StoreError::Full)),
@@ -668,6 +703,7 @@ mod tests {
                 false,
             ),
             (Box::new(BuildError::Durable(io())), "durable", true),
+            (Box::new(BuildError::Threads(io())), "thread", true),
             (
                 Box::new(ShutdownError::FromHandler),
                 "inside a handler",

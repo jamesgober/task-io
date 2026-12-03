@@ -2,3 +2,5 @@
 //! the timer thread follow with the pool.
 
 mod wheel;
+
+pub(crate) use wheel::{Wheel, WheelError};
