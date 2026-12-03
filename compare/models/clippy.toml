@@ -1,0 +1,2 @@
+# The loom models only; the harness above uses ../clippy.toml.
+msrv = "1.88"
