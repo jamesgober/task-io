@@ -35,6 +35,10 @@
   cells hold jobs as atomic words, so the job path needs no `unsafe`
   (PLAN D-037). loom models check every interleaving within their bound (CI
   runs them), and a property test checks it against a bounded FIFO model.
+- The wake protocol (internal): idle workers park, and a submit wakes at most
+  one, never leaving a job waiting while every worker sleeps; one worker at a
+  time may spin before going idle (PLAN D-030). Its loom models run on this
+  code and catch the lost wakeup fixed on 2026-10-19.
 
 ---
 
