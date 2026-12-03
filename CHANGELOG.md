@@ -23,6 +23,10 @@
 - `Fail` (`retry`, `retry_after`, `permanent`), with reasons kept to 1 KiB.
 - `RetryPolicy`: attempts, base and maximum backoff, retry budget, and full
   jitter.
+- The job ring (internal): a bounded multi-producer, multi-consumer queue whose
+  cells hold jobs as atomic words, so the job path needs no `unsafe`
+  (PLAN D-037). loom models check every interleaving within their bound (CI
+  runs them), and a property test checks it against a bounded FIFO model.
 
 ---
 

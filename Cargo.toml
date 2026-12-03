@@ -72,6 +72,15 @@ default = []
 # DEV DEPENDENCIES
 # #################################
 [dev-dependencies]
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+
+# loom models of the lock-free structures, only under `--cfg loom`, so it
+# never reaches a normal or test build (dev/PLAN.md D-017).
+[target.'cfg(loom)'.dev-dependencies]
+loom = "=0.7.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 
 # RELEASE PROFILE

@@ -31,6 +31,7 @@
 
 mod error;
 mod job;
+mod queue;
 mod retry;
 
 pub use error::{
