@@ -21,14 +21,6 @@
 //! found on 2026-10-19 is fixed here as there); the models below run this
 //! code itself.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the pool's workers, which land in a later change"
-    )
-)]
-
 use crate::queue::sync::{
     AtomicU64, AtomicUsize, Mutex, MutexGuard, Ordering, Thread, current, fence, park,
 };

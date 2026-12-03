@@ -175,6 +175,8 @@ impl Fail {
 }
 ```
 
+`key`, `deadline`, and `extend_lease` arrive with idempotency keys, job deadlines, and leases; the first pool change ships `id`, `name`, `payload`, `attempt`, `lane`, and `submit`.
+
 - A handler is any `Fn(&Job) -> Result<(), Fail> + Send + Sync + 'static`, a plain function or a closure.
 - `Fail::retry` is temporary: the job is retried with exponential backoff and full jitter, inside the handler's retry budget. `Fail::permanent` sends it to the DLQ at once.
 - A panic is caught and treated as `Fail::retry` with the panic message as the reason (configurable per handler in Tier 2).
@@ -297,6 +299,7 @@ Events never carry payloads. A sink must not block; task-io calls it from the th
 ```rust
 impl Dlq<'_> {
     pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
     pub fn list(&self, from: Option<JobId>, limit: usize) -> Vec<DeadJob>;
     pub fn replay(&self, id: JobId) -> Result<JobId, ReplayError>;   // a new attempt record
     pub fn discard(&self, id: JobId) -> Result<(), ReplayError>;
@@ -320,12 +323,12 @@ Every error type is `#[non_exhaustive]`, implements `std::error::Error`, and nam
 |---|---|
 | `Error` | `Build(BuildError)`, `Register(RegisterError)`, `Submit(SubmitError)`, `Shutdown(ShutdownError)`, `Os(std::io::Error)` |
 | `SubmitError` | `Full { lane }` (wait and retry, or raise `lane_capacity`), `TooLarge { size, limit }`, `UnknownHandler { name }`, `Duplicate { existing }` (the job holding the key; the key itself is not echoed back, since it can be sensitive), `Quota { tenant }`, `ShuttingDown`, `Store(StoreError)` |
-| `RegisterError` | `AlreadyRegistered { name }`, `InvalidName { name }`, `IsolationUnavailable` |
+| `RegisterError` | `AlreadyRegistered { name }`, `InvalidName { name }`, `IsolationUnavailable`, `TooMany { limit }` (1,024 handlers per pool, D-039) |
 | `CronError` | `Parse { at, reason }`, `NeverFires`, `UnknownSchedule` |
 | `CancelError` | `UnknownJob`, `Store(StoreError)` |
 | `LeaseError` | `Expired` (the job was handed to another worker; stop and return) |
-| `ReplayError` | `NotInDlq`, `Store(StoreError)` |
-| `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }`, `LaneCapacity`, `PayloadLimit`, `Retries { reason }`, `Durable(std::io::Error)` |
+| `ReplayError` | `NotInDlq`, `Store(StoreError)`, `Submit(SubmitError)` (the lane is full or the pool is shutting down; the job stays in the DLQ) |
+| `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }`, `LaneCapacity`, `PayloadLimit`, `Retries { reason }`, `Durable(std::io::Error)`, `Threads(std::io::Error)` (the OS refused a pool thread) |
 | `ShutdownError` | `FromHandler`, `Store(StoreError)` |
 | `StoreError` | `Unavailable { retry_after: Option<Duration> }` (transient: a network error, a failover, a rate limit; task-io retries the call with backoff and full jitter), `Timeout` (the call passed the store's `call_timeout`; also transient), `Io(std::io::Error)`, `Corrupt { at }`, `Full`, `Sealer(String)`, `Other(Box<dyn std::error::Error + Send + Sync>)` (backend-specific, treated as permanent). `StoreError::is_transient()` says which kind it is. |
 

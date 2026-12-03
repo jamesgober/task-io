@@ -20,14 +20,6 @@
 //! that counts cancelled entries not yet dropped, so insert-and-cancel churn
 //! cannot grow it.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the pool's timer thread, which lands in a later change"
-    )
-)]
-
 const LEVELS: usize = 6;
 const SLOT_BITS: u32 = 6;
 const SLOTS: usize = 1 << SLOT_BITS;
@@ -169,6 +161,13 @@ impl Wheel {
 
     /// Cancels a timer: O(1), marked and skipped later (lazy). False if it
     /// already fired or was cancelled.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by `Pool::cancel` and delayed submits, in a later change"
+        )
+    )]
     pub(crate) fn cancel(&mut self, id: TimerId) -> bool {
         match self.entries.get_mut(id.index as usize) {
             Some(e) if e.live && e.generation == id.generation => {

@@ -13,11 +13,6 @@
 //! time, and the owner's word stores happen before its release of `seq`,
 //! which happens before the next owner's acquire load of it.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the pool, which lands in a later change")
-)]
-
 use crate::queue::sync::{AtomicU64, AtomicUsize, Ordering};
 
 /// Keeps the head and tail on separate cache lines.
@@ -58,6 +53,13 @@ impl<const W: usize> Ring<W> {
     }
 
     /// The number of jobs it holds when full.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the health report, which lands with the controller"
+        )
+    )]
     pub(crate) fn capacity(&self) -> usize {
         self.mask + 1
     }

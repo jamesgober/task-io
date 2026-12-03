@@ -51,21 +51,36 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
 
   miri:
-    name: Miri (nightly)
+    name: Miri (nightly, ${{ matrix.part }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Every library test (DIRECTIVES section 2): undefined behavior in
+          # any `unsafe` block fails the build. The conformance suite runs at
+          # its quick size here (a debug build).
+          - part: library
+            args: --lib
+            flags: ""
+          # The pool's tests on its real threads, so Miri's data-race checks
+          # cover the whole job path. Each failed attempt records the wall
+          # clock, which Miri blocks unless isolation is off.
+          - part: pool
+            args: --test pool
+            flags: -Zmiri-disable-isolation
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri, rust-src
       - uses: Swatinem/rust-cache@v2
-      # Every library test under Miri (DIRECTIVES section 2): undefined
-      # behavior in any `unsafe` block fails the build. The conformance suite
-      # runs at its quick size here (a debug build).
       - name: Miri
+        env:
+          MIRIFLAGS: ${{ matrix.flags }}
         run: |
           cargo miri setup
-          cargo miri test --lib
+          cargo miri test ${{ matrix.args }}
 
   loom:
     name: loom models (task-io, ${{ matrix.part }})

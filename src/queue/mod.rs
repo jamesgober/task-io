@@ -7,6 +7,9 @@
 mod ring;
 mod wake;
 
+pub(crate) use ring::Ring;
+pub(crate) use wake::{Waiter, Wake};
+
 /// The atomics, lock, and thread parking the queues use: std's, or loom's
 /// under `--cfg loom`.
 pub(crate) mod sync {

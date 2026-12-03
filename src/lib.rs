@@ -22,7 +22,11 @@
 //! down in `dev/PLAN.md`, the API in `docs/API.md`, the performance contract
 //! in `dev/BENCHMARKS.md`, and the milestone schedule in `dev/ROADMAP.md`
 //! (all in the [repository](https://github.com/jamesgober/task-io)). So far:
-//! the error types, [`JobId`], [`Fail`], and [`RetryPolicy`].
+//! the error types, [`JobId`], [`Fail`], [`RetryPolicy`], the [`store`] seam
+//! with its conformance suite, and the first slice of the [`Pool`]: one
+//! lane, a fixed worker count, retries with backoff, the dead-letter queue,
+//! and shutdown with a deadline. Lanes with weights, delayed jobs, cron,
+//! idempotency keys, leases, events, health, and the controller follow.
 
 #![doc(html_root_url = "https://docs.rs/task-io")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -31,6 +35,7 @@
 
 mod error;
 mod job;
+mod pool;
 mod queue;
 mod retry;
 pub mod store;
@@ -41,6 +46,7 @@ pub use error::{
     ShutdownError, StoreError, SubmitError,
 };
 pub use job::{Fail, JobId, ParseJobIdError};
+pub use pool::{Builder, Dlq, Job, Pool, ShutdownReport};
 pub use retry::RetryPolicy;
 
 /// Crate version string, populated by Cargo at build time.

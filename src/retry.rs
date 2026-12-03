@@ -69,13 +69,6 @@ impl RetryPolicy {
     /// The wait after failed attempt `attempt`, with full jitter: `rand`
     /// spread uniformly over 0 to `backoff(attempt)`. A handler's own delay
     /// replaces the backoff, capped at `max`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by the workers, which land in a later change"
-        )
-    )]
     pub(crate) fn delay(&self, attempt: u32, asked: Option<Duration>, rand: u64) -> Duration {
         if let Some(d) = asked {
             return d.min(self.max);
@@ -88,13 +81,6 @@ impl RetryPolicy {
     }
 
     /// The checks `Builder::build` makes.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by the builder, which lands in a later change"
-        )
-    )]
     pub(crate) fn check(&self) -> Result<(), BuildError> {
         if self.max_attempts == 0 {
             return Err(BuildError::Retries {
