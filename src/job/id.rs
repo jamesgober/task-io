@@ -53,6 +53,8 @@ fn next_local() -> u64 {
 pub(crate) fn random_u64() -> u64 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u32(std::process::id());
+    // Miri isolates the wall clock; the hasher keys are random there too.
+    #[cfg(not(miri))]
     if let Ok(t) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         h.write_u128(t.as_nanos());
     }
