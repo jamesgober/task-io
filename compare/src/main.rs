@@ -996,13 +996,14 @@ fn i24(o: &Opts, r: &mut Report) {
         ("no repair (fixed)", Policy::None),
         ("elastic (tokio-like)", Policy::Elastic),
     ];
-    let mut cases: Vec<(String, Fault, f64)> = vec![(
+    let mut cases: Vec<(String, Fault, f64, bool)> = vec![(
         "one job hangs for 15 s, 1 ms jobs".into(),
         Fault::Hang {
             at_ns: at,
             for_ns: 15_000_000_000,
         },
         0.0,
+        true,
     )];
     for factor in [1.5f64, 2.0, 3.0] {
         for sigma in [0.0f64, 0.25, 0.5] {
@@ -1010,17 +1011,40 @@ fn i24(o: &Opts, r: &mut Report) {
                 format!("one worker {factor}x slower, job-time spread {sigma}"),
                 Fault::Slow { at_ns: at, factor },
                 sigma,
+                true,
             ));
         }
     }
-    for (what, fault, sigma) in cases {
-        let v = format!("simulated W-13, 4 workers at 85%, Poisson: {what}");
+    // W-13's own arrivals are paced, not Poisson.
+    cases.push((
+        "one job hangs for 15 s, 1 ms jobs".into(),
+        Fault::Hang {
+            at_ns: at,
+            for_ns: 15_000_000_000,
+        },
+        0.0,
+        false,
+    ));
+    cases.push((
+        "one worker 2x slower, job-time spread 0".into(),
+        Fault::Slow {
+            at_ns: at,
+            factor: 2.0,
+        },
+        0.0,
+        false,
+    ));
+    for (what, fault, sigma, poisson) in cases {
+        let v = format!(
+            "simulated W-13, 4 workers at 85%, {}: {what}",
+            if poisson { "Poisson" } else { "paced" }
+        );
         for (name, policy) in policies {
             if !o.wants(name) {
                 continue;
             }
             let res: Vec<_> = (1..=seeds)
-                .map(|seed| sim_repair::run(&Scenario::w13(fault, sigma, true, seed), policy))
+                .map(|seed| sim_repair::run(&Scenario::w13(fault, sigma, poisson, seed), policy))
                 .collect();
             let label: &'static str = Box::leak(format!("sim {name}").into_boxed_str());
             let detect: Vec<f64> = res
