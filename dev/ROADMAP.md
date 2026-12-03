@@ -55,7 +55,7 @@ Exit: W, D, R, and K benchmarks pass the gate on R1 and R2 (W-12, W-13, W-14 inc
 - [ ] Controller: signals (backlog, queue wait, rates, busy vs blocked from per-thread CPU time, slow-worker detection), scaling with hysteresis, cooldown, and rate cap, repair (slow, stuck, failing, dead), the zombie cap, events, idle parking, self-restart.
 - [ ] Lanes with weights, deficit round robin, aging, tenant quotas.
 - [ ] `Pool`, `Builder`, `register`, `submit`, `try_submit`, `submit_after`, `submit_at`, `cron`, the job builder, `health`.
-- [ ] Back-pressure with a deadline.
+- [x] Back-pressure with a deadline. (`submit` waits for room up to the job's deadline, 1 s by default, then `SubmitError::Full`; `try_submit` never waits; D-041. Admission by expected wait, I-29, is a separate experiment.)
 - [ ] Timer wheel for delayed jobs; cron parser (fuzz target first) and next-fire, with DST and leap-day tests.
 - [ ] Failure classification, retries with backoff and full jitter, retry budgets, circuit breakers.
 - [x] DLQ with attempt history; inspection and replay.

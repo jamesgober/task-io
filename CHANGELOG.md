@@ -61,6 +61,11 @@
   (RESEARCH I-43); `Builder::delayed_capacity` bounds how many wait at once
   (default 1,048,576), with `SubmitError::DelayedFull` and
   `BuildError::DelayedCapacity` (PLAN D-040).
+- `Pool::job` and `JobBuilder`: one job with a deadline (which also bounds
+  how long `submit` waits for room), a delay or wall-clock time, and its own
+  attempt limit, kept across retries; `Job::deadline` for the handler. A
+  job's options ride in its ring cell when its payload is at most 48 bytes,
+  and a plain submit costs what it did (PLAN D-041).
 
 ---
 
