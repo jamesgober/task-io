@@ -68,17 +68,29 @@ jobs:
           cargo miri test --lib
 
   loom:
-    name: loom models (task-io)
+    name: loom models (task-io, ${{ matrix.part }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The longest model (three spinning workers, about 21 minutes alone)
+        # gets its own runner. Running the models in parallel in one process
+        # made them slower, not faster (they contend), so each part runs them
+        # one at a time.
+        include:
+          - part: queues
+            args: "queue -- --test-threads=1 --skip queue::wake::loom_tests::spinning_three_workers_two_jobs"
+          - part: three spinning workers
+            args: "queue::wake::loom_tests::spinning_three_workers_two_jobs -- --exact"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Every interleaving of the lock-free queues within loom's preemption
-      # bound (DIRECTIVES section 2). loom is a dev-dependency only under
-      # `cfg(loom)`, so no other build sees it.
+      # Every interleaving of the lock-free queues and the wake protocol
+      # within loom's preemption bound (DIRECTIVES section 2). loom is a
+      # dev-dependency only under `cfg(loom)`, so no other build sees it.
       - name: loom
-        run: cargo test --release --lib queue -- --test-threads=1
+        run: cargo test --release --lib ${{ matrix.args }}
         env:
           RUSTFLAGS: "-D warnings --cfg loom"
 
