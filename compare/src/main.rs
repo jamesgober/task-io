@@ -18,6 +18,8 @@ mod proto_cron;
 mod proto_cancel;
 // Experiment I-28: CRC-32C for durable records.
 mod proto_crc;
+// Experiment I-48: a job ring with no unsafe.
+mod proto_safe_ring;
 // Experiment I-43: the `proto-wheel-intake` D-01 contender.
 mod proto_intake;
 // Experiments I-11, I-18 (and I-28's P-01 test): the `proto-log` P-01 contender.
@@ -133,6 +135,7 @@ fn main() {
             "I-21" => i21(&o, &mut report),
             "I-24" => i24(&o, &mut report),
             "I-28" => i28(&o, &mut report),
+            "I-48" => i48(&o, &mut report),
             "I-33" => i33(&o, &mut report),
             "I-34" => i34(&o, &mut report),
             "I-43" => i43(&o, &mut report),
@@ -1172,6 +1175,42 @@ fn i24(o: &Opts, r: &mut Report) {
                     res.false_stuck as f64,
                 )
                 .info(),
+            );
+        }
+    }
+}
+
+/// Experiment I-48 (dev/RESEARCH.md): the same Vyukov ring moving 88-byte
+/// jobs, with atomic-word cells (no `unsafe`) and with `UnsafeCell` cells.
+/// Not a gated suite.
+fn i48(o: &Opts, r: &mut Report) {
+    use proto_safe_ring::{RawRing, SafeRing, time};
+    let (n, runs) = if o.quick {
+        (1_000_000, 3)
+    } else {
+        (5_000_000, 7)
+    };
+    for (p, c) in [(1usize, 0usize), (1, 1), (4, 4), (16, 16)] {
+        let v = if c == 0 {
+            format!("{n} jobs of 88 bytes, push then pop on one thread")
+        } else {
+            format!("{n} jobs of 88 bytes, {p} producers, {c} consumers, 65,536 cells")
+        };
+        for name in ["atomic-word cells (safe)", "UnsafeCell cells"] {
+            if !o.wants(name) {
+                continue;
+            }
+            let xs: Vec<f64> = (0..runs)
+                .map(|_| {
+                    if name.starts_with("atomic") {
+                        time(&SafeRing::new(65_536), p, c, n)
+                    } else {
+                        time(&RawRing::new(65_536), p, c, n)
+                    }
+                })
+                .collect();
+            r.push(
+                Row::summary("I-48", v.clone(), name, p, "time per job", "ns", false, &xs).info(),
             );
         }
     }
