@@ -67,6 +67,21 @@ jobs:
           cargo miri setup
           cargo miri test --lib
 
+  loom:
+    name: loom models (task-io)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Every interleaving of the lock-free queues within loom's preemption
+      # bound (DIRECTIVES section 2). loom is a dev-dependency only under
+      # `cfg(loom)`, so no other build sees it.
+      - name: loom
+        run: cargo test --release --lib queue -- --test-threads=1
+        env:
+          RUSTFLAGS: "-D warnings --cfg loom"
+
   security:
     name: Security (audit + deny)
     runs-on: ubuntu-latest

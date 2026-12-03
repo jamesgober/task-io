@@ -31,6 +31,10 @@
 - `task_io::store::conformance`: the store conformance suite (C-1 to C-8,
   C-14, C-15, C-17), returning the failing check and its seed instead of
   panicking; a store with no token fencing fails it.
+- The job ring (internal): a bounded multi-producer, multi-consumer queue whose
+  cells hold jobs as atomic words, so the job path needs no `unsafe`
+  (PLAN D-037). loom models check every interleaving within their bound (CI
+  runs them), and a property test checks it against a bounded FIFO model.
 
 ---
 
