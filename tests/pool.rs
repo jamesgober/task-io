@@ -634,3 +634,180 @@ fn delayed_jobs_from_many_threads_each_run_once() {
     let pool = Arc::try_unwrap(pool).ok().unwrap();
     pool.shutdown(Duration::from_secs(10)).unwrap();
 }
+
+type Runs = Vec<(u32, Option<Instant>)>;
+
+#[test]
+fn a_job_sees_its_deadline_and_keeps_its_options_across_retries() {
+    let pool = Pool::builder()
+        .workers(1..=1)
+        .retries(fast_retries(10))
+        .build()
+        .unwrap();
+    // Each run's attempt number and deadline.
+    let seen: Arc<Mutex<Runs>> = Arc::default();
+    {
+        let seen = seen.clone();
+        pool.register("flaky", move |job: &Job| {
+            seen.lock().unwrap().push((job.attempt(), job.deadline()));
+            Err(Fail::retry("down"))
+        })
+        .unwrap();
+    }
+    // Options ride in the cell up to 48 payload bytes, and outside it with
+    // the payload past that: every size carries them.
+    for len in [8usize, 48, 49, 64, 300] {
+        seen.lock().unwrap().clear();
+        let before = Instant::now();
+        let id = pool
+            .job("flaky", &payload(len as u64, len))
+            .deadline(Duration::from_secs(30))
+            .max_attempts(3)
+            .submit()
+            .unwrap();
+        let after = Instant::now();
+        eventually("the job is dead-lettered", || {
+            pool.dlq().list(None, 10).iter().any(|d| d.id == id)
+        });
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.iter().map(|s| s.0).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "the job's limit replaces the pool's 10"
+        );
+        let deadline = seen[0].1.expect("a deadline");
+        assert!(deadline >= before + Duration::from_secs(30));
+        assert!(deadline <= after + Duration::from_secs(30) + Duration::from_millis(1));
+        assert!(
+            seen.iter().all(|s| s.1 == Some(deadline)),
+            "retries keep the deadline"
+        );
+    }
+    // A plain submit has none, and uses the pool's policy.
+    pool.register("plain", |job: &Job| {
+        assert!(job.deadline().is_none());
+        Ok(())
+    })
+    .unwrap();
+    pool.submit("plain", b"").unwrap();
+    let report = pool.shutdown(Duration::from_secs(10)).unwrap();
+    assert!(report.returned.is_empty() && report.abandoned.is_empty());
+}
+
+#[test]
+fn max_attempts_of_zero_still_runs_the_job_once() {
+    let pool = Pool::builder().workers(1..=1).build().unwrap();
+    let runs = Arc::new(AtomicU32::new(0));
+    {
+        let runs = runs.clone();
+        pool.register("fails", move |_: &Job| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Err(Fail::retry("down"))
+        })
+        .unwrap();
+    }
+    let id = pool.job("fails", b"").max_attempts(0).submit().unwrap();
+    eventually("dead-lettered", || !pool.dlq().is_empty());
+    let dead = pool.dlq().list(None, 1);
+    assert_eq!((dead[0].id, dead[0].attempts.len()), (id, 1));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    pool.shutdown(Duration::from_secs(10)).unwrap();
+}
+
+#[test]
+fn submit_never_waits_past_the_jobs_deadline() {
+    let pool = Pool::builder()
+        .workers(1..=1)
+        .lane_capacity(2)
+        .build()
+        .unwrap();
+    let release = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    {
+        let (release, started) = (release.clone(), started.clone());
+        pool.register("hold", move |_: &Job| {
+            started.store(true, Ordering::SeqCst);
+            while !release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    // One job holds the worker, two fill the lane.
+    pool.submit("hold", b"").unwrap();
+    eventually("the worker is busy", || started.load(Ordering::SeqCst));
+    pool.submit("hold", b"").unwrap();
+    pool.submit("hold", b"").unwrap();
+
+    let refused = pool.job("hold", b"").try_submit();
+    assert!(
+        matches!(refused, Err(SubmitError::Full { .. })),
+        "{refused:?}"
+    );
+
+    let wait = Duration::from_millis(60);
+    let t = Instant::now();
+    let refused = pool.job("hold", b"").deadline(wait).submit();
+    let waited = t.elapsed();
+    assert!(
+        matches!(refused, Err(SubmitError::Full { .. })),
+        "{refused:?}"
+    );
+    assert!(waited >= wait, "gave up early: {waited:?}");
+    // Well under the 1 s a submit without a deadline waits. Under Miri a
+    // single pass of the wait loop can take longer than that in real time,
+    // so only the lower bound is checked there.
+    if !cfg!(miri) {
+        assert!(waited < Duration::from_millis(900), "waited {waited:?}");
+    }
+
+    release.store(true, Ordering::SeqCst);
+    let report = pool.shutdown(Duration::from_secs(10)).unwrap();
+    assert!(report.returned.is_empty() && report.abandoned.is_empty());
+}
+
+#[test]
+fn a_builder_delay_or_time_never_runs_the_job_early() {
+    let pool = Pool::builder().workers(2..=2).build().unwrap();
+    let ran: Arc<Mutex<HashMap<u64, Instant>>> = Arc::default();
+    {
+        let ran = ran.clone();
+        pool.register("stamp", move |job: &Job| {
+            let mut n = [0u8; 8];
+            n.copy_from_slice(&job.payload()[..8]);
+            ran.lock()
+                .unwrap()
+                .insert(u64::from_le_bytes(n), Instant::now());
+            Ok(())
+        })
+        .unwrap();
+    }
+    let delay = Duration::from_millis(30);
+    let jobs: u64 = if cfg!(miri) { 4 } else { 200 };
+    let mut sent = Vec::new();
+    for n in 0..jobs {
+        let p = payload(n, if n % 2 == 0 { 16 } else { 200 });
+        let start = Instant::now();
+        let b = pool.job("stamp", &p).deadline(Duration::from_secs(60));
+        let b = if n % 4 < 2 {
+            b.after(delay)
+        } else {
+            b.at(std::time::SystemTime::now() + delay)
+        };
+        b.submit().unwrap();
+        sent.push(start);
+    }
+    eventually("every job ran", || ran.lock().unwrap().len() as u64 == jobs);
+    let ran = ran.lock().unwrap();
+    for (n, start) in sent.iter().enumerate() {
+        let at = ran[&(n as u64)];
+        assert!(
+            at - *start >= delay,
+            "job {n} ran {:?} early",
+            delay - (at - *start)
+        );
+    }
+    drop(ran);
+    pool.shutdown(Duration::from_secs(10)).unwrap();
+}

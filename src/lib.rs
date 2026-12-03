@@ -24,8 +24,9 @@
 //! (all in the [repository](https://github.com/jamesgober/task-io)). So far:
 //! the error types, [`JobId`], [`Fail`], [`RetryPolicy`], the [`store`] seam
 //! with its conformance suite, and the first slices of the [`Pool`]: one
-//! lane, a fixed worker count, delayed jobs, retries with backoff, the
-//! dead-letter queue, and shutdown with a deadline. Lanes with weights,
+//! lane, a fixed worker count, delayed jobs, per-job deadlines and attempt
+//! limits ([`JobBuilder`]), retries with backoff, the dead-letter queue, and
+//! shutdown with a deadline. Lanes with weights,
 //! cron, idempotency keys, leases, events, health, and the controller
 //! follow.
 
@@ -47,7 +48,7 @@ pub use error::{
     ShutdownError, StoreError, SubmitError,
 };
 pub use job::{Fail, JobId, ParseJobIdError};
-pub use pool::{Builder, Dlq, Job, Pool, ShutdownReport};
+pub use pool::{Builder, Dlq, Job, JobBuilder, Pool, ShutdownReport};
 pub use retry::RetryPolicy;
 
 /// Crate version string, populated by Cargo at build time.

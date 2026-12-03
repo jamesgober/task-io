@@ -175,7 +175,7 @@ impl Fail {
 }
 ```
 
-`key`, `deadline`, and `extend_lease` arrive with idempotency keys, job deadlines, and leases; the first pool change ships `id`, `name`, `payload`, `attempt`, `lane`, and `submit`.
+`key` and `extend_lease` arrive with idempotency keys and leases; `id`, `name`, `payload`, `attempt`, `lane`, `deadline`, and `submit` ship now. `deadline` is the time the job became due plus the deadline it was submitted with (`None` without one); a job whose deadline has passed still runs, and the handler decides what a late run is worth (D-041).
 
 - A handler is any `Fn(&Job) -> Result<(), Fail> + Send + Sync + 'static`, a plain function or a closure.
 - `Fail::retry` is temporary: the job is retried with exponential backoff and full jitter, inside the handler's retry budget. `Fail::permanent` sends it to the DLQ at once.
@@ -211,6 +211,13 @@ pool.job("charge_card", &payload)
 ```
 
 A job with a key is refused (`SubmitError::Duplicate`) if the same key completed or is in flight within the dedupe window.
+
+`deadline`, `after`, `at`, `max_attempts`, `submit`, and `try_submit` ship now; `lane`, `tenant`, and `key` join with lanes with weights, tenant quotas, and the dedupe window. Their rules (D-041):
+
+- The deadline counts from when the job is due: the submit call, or the end of its delay. It also bounds how long `submit` waits for room (1 s without one); `try_submit` never waits. The handler reads it as `Job::deadline`; task-io does not drop a late job.
+- `after` and `at` replace each other; they behave as `submit_after` and `submit_at`.
+- `max_attempts` replaces the pool's `RetryPolicy::max_attempts` for this job; backoff and budget still come from the pool. 0 counts as 1. Retries keep the job's deadline and attempt limit; a job replayed from the DLQ is a new job under the pool's policy.
+- Cost: a job whose payload is at most 48 bytes keeps its options in its ring cell, so options add one clock read for a deadline and no allocation; a larger payload goes out of line with its options, as a payload over 64 bytes always does. A plain `submit` never touches this code.
 
 ---
 

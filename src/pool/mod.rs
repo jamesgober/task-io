@@ -2,7 +2,8 @@
 //! retried with backoff or dead-lettered, and shutdown drains.
 //!
 //! So far the `0.3.0` pipeline has one lane, a fixed worker count, delayed
-//! submits, retries, the dead-letter queue, and shutdown with a deadline.
+//! submits, per-job options ([`JobBuilder`]), retries, the dead-letter
+//! queue, and shutdown with a deadline.
 //! Lanes with weights, cron, keys, leases, events, health, and the
 //! controller that scales and repairs workers come in later changes
 //! (`dev/ROADMAP.md`).
@@ -11,6 +12,7 @@ mod builder;
 mod cell;
 mod dlq;
 mod job;
+mod job_builder;
 mod payload;
 mod registry;
 mod timer;
@@ -19,6 +21,7 @@ mod worker;
 pub use builder::Builder;
 pub use dlq::Dlq;
 pub use job::Job;
+pub use job_builder::JobBuilder;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -34,7 +37,7 @@ use crate::retry::RetryPolicy;
 use crate::store::{Attempt, DeadJob};
 use cell::{Body, INLINE, WORDS, Words};
 use dlq::{Dead, DeadLetters};
-use payload::Payloads;
+use payload::{Extra, Payloads};
 use registry::Registry;
 use timer::{Held, Timer};
 use worker::{ON_POOL_THREAD, Record};
@@ -128,7 +131,29 @@ impl Shared {
         let Some(handler) = self.registry.lookup(name) else {
             return Err(SubmitError::UnknownHandler { name: name.into() });
         };
-        self.submit_index(handler, payload, wait)
+        self.submit_index(handler, payload, wait, Extra::NONE)
+    }
+
+    /// A submit with options; with none it is the plain path: no clock
+    /// read, and a small payload rides inline.
+    pub(crate) fn submit_with(
+        &self,
+        name: &str,
+        payload: &[u8],
+        wait: Option<Duration>,
+        opts: Opts,
+    ) -> Result<JobId, SubmitError> {
+        let Some(handler) = self.registry.lookup(name) else {
+            return Err(SubmitError::UnknownHandler { name: name.into() });
+        };
+        // Ticks are read by truncation: one more makes the deadline never
+        // earlier than the submit call plus the job's deadline.
+        let due = if opts.deadline.is_some() {
+            self.now_tick().saturating_add(1)
+        } else {
+            0
+        };
+        self.submit_index(handler, payload, wait, opts.extra(due))
     }
 
     /// `Job::submit`: marks the worker's record while it runs, so shutdown
@@ -153,6 +178,7 @@ impl Shared {
         handler: u32,
         payload: &[u8],
         wait: Option<Duration>,
+        extra: Extra,
     ) -> Result<JobId, SubmitError> {
         if self.state() != RUNNING {
             return Err(SubmitError::ShuttingDown);
@@ -164,10 +190,14 @@ impl Shared {
             });
         }
         let id = self.ids.next();
-        let words = if payload.len() <= INLINE {
+        // The plain job first: no options, a payload that fits the cell.
+        let words = if extra.is_none() && payload.len() <= INLINE {
             cell::inline(id, handler, 1, payload)
         } else {
-            cell::outline(id, handler, 1, self.payloads.put(payload.into()))
+            match cell::pack(id, handler, 1, payload, extra) {
+                Some(w) => w,
+                None => cell::outline(id, handler, 1, self.payloads.put(payload.into(), extra)),
+            }
         };
         match self.push(&words, wait) {
             Ok(()) => Ok(id),
@@ -238,14 +268,24 @@ impl Shared {
             at_ms: wall_ms(),
             reason: fail.reason().to_string(),
         };
-        let retry = !fail.is_permanent() && job.attempt() < self.retries.max_attempts;
+        let max_attempts = match job.extra().max_attempts {
+            0 => self.retries.max_attempts,
+            n => n,
+        };
+        let retry = !fail.is_permanent() && job.attempt() < max_attempts;
         if retry {
             let delay = self.retries.delay(job.attempt(), fail.delay(), rand);
             let due = self
                 .now_tick()
                 .saturating_add(u64::try_from(delay.as_micros()).unwrap_or(u64::MAX));
             let payload = job.take_payload();
-            let words = self.encode(job.id(), job.handler(), job.attempt() + 1, payload);
+            let words = self.encode(
+                job.id(),
+                job.handler(),
+                job.attempt() + 1,
+                payload,
+                job.extra(),
+            );
             // The attempt is recorded before the retry is filed: with a short
             // backoff the retry can run, and fail again, at once.
             lock(&self.history)
@@ -292,7 +332,7 @@ impl Shared {
     /// Takes a job's payload back out of its words (and the slab).
     fn payload_of(&self, w: &Words) -> Box<[u8]> {
         match cell::read(w).body {
-            Body::Outline(key) => self.payloads.take(key).unwrap_or_default(),
+            Body::Outline(key) => self.payloads.take(key).map(|k| k.0).unwrap_or_default(),
             Body::Inline(len) => {
                 let mut out = [0u8; INLINE];
                 let n = cell::copy_inline(w, len, &mut out);
@@ -301,16 +341,22 @@ impl Shared {
         }
     }
 
-    /// Words for a job, putting a large payload in the slab.
-    fn encode(&self, id: JobId, handler: u32, attempt: u32, payload: Box<[u8]>) -> Words {
-        if payload.len() <= INLINE {
-            cell::inline(id, handler, attempt, &payload)
-        } else {
-            cell::outline(id, handler, attempt, self.payloads.put(payload))
+    /// Words for a job, putting its payload and options in the slab when
+    /// they do not fit the cell.
+    fn encode(
+        &self,
+        id: JobId,
+        handler: u32,
+        attempt: u32,
+        payload: Box<[u8]>,
+        extra: Extra,
+    ) -> Words {
+        match cell::pack(id, handler, attempt, &payload, extra) {
+            Some(w) => w,
+            None => cell::outline(id, handler, attempt, self.payloads.put(payload, extra)),
         }
     }
 
-    /// The timer thread's body.
     /// The timer thread's body. Returns the jobs it still holds when the
     /// pool stops, for shutdown's report.
     fn run_timer(&self) -> Vec<Words> {
@@ -377,13 +423,16 @@ impl Shared {
     }
 
     /// A job for `handler` that must not run before `delay` has passed (and,
-    /// with `not_before` set, before that wall-clock microsecond).
-    fn submit_delayed(
+    /// with `not_before` set, before that wall-clock microsecond). Waits up
+    /// to `wait` for room in the timer.
+    pub(crate) fn submit_delayed(
         &self,
         name: &str,
         payload: &[u8],
         delay: Duration,
         not_before: u64,
+        wait: Option<Duration>,
+        opts: Opts,
     ) -> Result<JobId, SubmitError> {
         let Some(handler) = self.registry.lookup(name) else {
             return Err(SubmitError::UnknownHandler { name: name.into() });
@@ -397,8 +446,6 @@ impl Shared {
                 limit: self.payload_limit,
             });
         }
-        let id = self.ids.next();
-        let words = self.encode(id, handler, 1, payload.into());
         // Ticks are whole microseconds, read by truncation: rounding the
         // delay up and adding one tick means the job can never fire before
         // `delay` has passed.
@@ -406,10 +453,9 @@ impl Shared {
             .now_tick()
             .saturating_add(micros_up(delay))
             .saturating_add(1);
-        if self.file_delayed(
-            &timer::entry(due, not_before, &words),
-            Some(self.submit_wait),
-        ) {
+        let id = self.ids.next();
+        let words = self.encode(id, handler, 1, payload.into(), opts.extra(due));
+        if self.file_delayed(&timer::entry(due, not_before, &words), wait) {
             return Ok(id);
         }
         self.free(&words);
@@ -423,8 +469,74 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// `submit_after`: a zero delay is a plain submit.
+    pub(crate) fn submit_after(
+        &self,
+        name: &str,
+        payload: &[u8],
+        delay: Duration,
+        wait: Option<Duration>,
+        opts: Opts,
+    ) -> Result<JobId, SubmitError> {
+        if delay.is_zero() {
+            return self.submit_with(name, payload, wait, opts);
+        }
+        self.submit_delayed(name, payload, delay, 0, wait, opts)
+    }
+
+    /// `submit_at`: a time not in the future is a plain submit.
+    pub(crate) fn submit_at(
+        &self,
+        name: &str,
+        payload: &[u8],
+        at: SystemTime,
+        wait: Option<Duration>,
+        opts: Opts,
+    ) -> Result<JobId, SubmitError> {
+        let delay = at
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO);
+        let not_before = at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| micros_up(d).max(1));
+        if delay.is_zero() || not_before == 0 {
+            return self.submit_with(name, payload, wait, opts);
+        }
+        self.submit_delayed(name, payload, delay, not_before, wait, opts)
+    }
+}
+
+/// Options for one submit, set through [`JobBuilder`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Opts {
+    /// How long after it is due the job should be done by.
+    pub(crate) deadline: Option<Duration>,
+    /// Attempts allowed, the first run included; 0 for the pool's policy.
+    pub(crate) max_attempts: u32,
+}
+
+impl Opts {
+    /// No options: the plain submit.
+    pub(crate) const NONE: Opts = Opts {
+        deadline: None,
+        max_attempts: 0,
+    };
+
+    /// What the job carries, for a job due at tick `due`.
+    fn extra(self, due: u64) -> Extra {
+        Extra {
+            // Never 0, which means "none".
+            deadline: self
+                .deadline
+                .map_or(0, |d| due.saturating_add(micros_up(d)).max(1)),
+            max_attempts: self.max_attempts,
+        }
+    }
+}
+
 /// `d` in whole microseconds, rounded up.
-fn micros_up(d: Duration) -> u64 {
+pub(crate) fn micros_up(d: Duration) -> u64 {
     let us = d.as_micros() + u128::from(d.subsec_nanos() % 1_000 != 0);
     u64::try_from(us).unwrap_or(u64::MAX)
 }
@@ -663,10 +775,13 @@ impl Pool {
         delay: Duration,
         payload: &[u8],
     ) -> Result<JobId, SubmitError> {
-        if delay.is_zero() {
-            return self.submit(name, payload);
-        }
-        self.shared.submit_delayed(name, payload, delay, 0)
+        self.shared.submit_after(
+            name,
+            payload,
+            delay,
+            Some(self.shared.submit_wait),
+            Opts::NONE,
+        )
     }
 
     /// Submits a job that runs at wall-clock time `at` or later, never
@@ -695,16 +810,27 @@ impl Pool {
         at: SystemTime,
         payload: &[u8],
     ) -> Result<JobId, SubmitError> {
-        let delay = at
-            .duration_since(SystemTime::now())
-            .unwrap_or(Duration::ZERO);
-        let not_before = at
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| micros_up(d).max(1));
-        if delay.is_zero() || not_before == 0 {
-            return self.submit(name, payload);
-        }
-        self.shared.submit_delayed(name, payload, delay, not_before)
+        self.shared
+            .submit_at(name, payload, at, Some(self.shared.submit_wait), Opts::NONE)
+    }
+
+    /// One job with options: a deadline, a delay or a wall-clock time, and
+    /// an attempt limit ([`JobBuilder`]).
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// use task_io::{Job, Pool};
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// pool.register("charge_card", |_: &Job| Ok(()))?;
+    /// pool.job("charge_card", b"order-1042")
+    ///     .deadline(Duration::from_secs(5))
+    ///     .max_attempts(3)
+    ///     .submit()?;
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn job<'a>(&'a self, name: &'a str, payload: &'a [u8]) -> JobBuilder<'a> {
+        JobBuilder::new(self, name, payload)
     }
 
     /// The dead-letter queue.

@@ -7,6 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use crate::error::ReplayError;
 use crate::job::JobId;
 use crate::pool::Pool;
+use crate::pool::payload::Extra;
 use crate::store::DeadJob;
 
 /// A dead job as the pool keeps it: what [`Dlq::list`] shows, plus what a
@@ -185,7 +186,9 @@ impl Dlq<'_> {
 
     /// Submits a dead job again, as a new job with a new id and its
     /// attempts counted from 1, and removes it from the queue. It is tried
-    /// once, without waiting for room.
+    /// once, without waiting for room. It runs under the pool's retry
+    /// policy, without the deadline or attempt limit it was first submitted
+    /// with.
     ///
     /// # Errors
     ///
@@ -222,7 +225,7 @@ impl Dlq<'_> {
         };
         let seq = *seq;
         let new_id = shared
-            .submit_index(dead.handler, &dead.payload, None)
+            .submit_index(dead.handler, &dead.payload, None, Extra::NONE)
             .map_err(ReplayError::Submit)?;
         q.jobs.remove(&id);
         q.order.remove(&seq);

@@ -2,11 +2,13 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::error::SubmitError;
 use crate::job::JobId;
 use crate::pool::Shared;
 use crate::pool::cell::{self, Body, INLINE, Words};
+use crate::pool::payload::Extra;
 
 /// The job a handler is running: its id, handler name, payload, and attempt
 /// number, and a way to submit follow-up jobs.
@@ -45,6 +47,8 @@ pub struct Job {
     inline: [u8; INLINE],
     len: usize,
     big: Option<Box<[u8]>>,
+    /// Options set through `Pool::job`, if any.
+    extra: Extra,
 }
 
 impl Job {
@@ -58,6 +62,7 @@ impl Job {
             inline: [0; INLINE],
             len: 0,
             big: None,
+            extra: Extra::NONE,
         }
     }
 
@@ -72,12 +77,15 @@ impl Job {
         match h.body {
             Body::Inline(len) => {
                 self.big = None;
+                self.extra = h.extra;
                 self.len = cell::copy_inline(w, len, &mut self.inline);
                 true
             }
             Body::Outline(key) => {
                 self.len = 0;
-                self.big = self.shared.payloads.take(key);
+                let kept = self.shared.payloads.take(key);
+                self.extra = kept.as_ref().map_or(Extra::NONE, |k| k.1);
+                self.big = kept.map(|k| k.0);
                 self.big.is_some()
             }
         }
@@ -94,6 +102,11 @@ impl Job {
 
     pub(crate) fn handler(&self) -> u32 {
         self.handler
+    }
+
+    /// The options it was submitted with, carried over to its retries.
+    pub(crate) fn extra(&self) -> Extra {
+        self.extra
     }
 
     /// The job's id, the one `submit` returned.
@@ -204,6 +217,33 @@ impl Job {
         "default"
     }
 
+    /// When the job should be done by, if it was submitted with
+    /// [`JobBuilder::deadline`](crate::JobBuilder::deadline): the time it
+    /// became due plus the deadline. Retries keep it. task-io does not drop
+    /// a job whose deadline has passed; the handler decides what a late run
+    /// is worth (often `Err(Fail::permanent(..))`).
+    ///
+    /// ```
+    /// # use std::time::{Duration, Instant};
+    /// # use task_io::{Fail, Job, Pool};
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// pool.register("quote", |job: &Job| match job.deadline() {
+    ///     Some(d) if Instant::now() > d => Err(Fail::permanent("too late to matter")),
+    ///     _ => Ok(()),
+    /// })?;
+    /// pool.job("quote", b"EURUSD").deadline(Duration::from_secs(2)).submit()?;
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn deadline(&self) -> Option<Instant> {
+        if self.extra.deadline == 0 {
+            return None;
+        }
+        self.shared
+            .epoch
+            .checked_add(Duration::from_micros(self.extra.deadline))
+    }
+
     /// Submits a follow-up job from inside a handler, as
     /// [`Pool::submit`](crate::Pool::submit) does.
     ///
@@ -242,6 +282,7 @@ impl fmt::Debug for Job {
             .field("id", &self.id)
             .field("name", &self.name())
             .field("attempt", &self.attempt)
+            .field("deadline", &self.deadline())
             .field("payload_len", &self.payload().len())
             .finish()
     }
