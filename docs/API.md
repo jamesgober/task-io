@@ -110,14 +110,14 @@ impl Pool {
 | `try_submit` | As `submit`, but never waits: `SubmitError::Full` at once. |
 | `submit_after` / `submit_at` | Delayed jobs. Never run early. `submit_at` takes wall-clock time; a time in the past runs now. A `submit_at` job also never runs before its time when the system clock is set back meanwhile; a clock set forward does not bring it earlier. When the pool already holds `delayed_capacity` delayed jobs and retries, the submit waits for room until the job's deadline, then returns `SubmitError::DelayedFull`. |
 | `job` | The Tier 2 builder for one job (lane, key, deadline, tenant, attempts). |
-| `cron` | Runs `name` on a schedule. Five fields (minute, hour, day of month, month, day of week) or six with seconds first: lists, ranges, steps, month and day names, 0 or 7 for Sunday, and `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`; at most 256 bytes of ASCII. Evaluated in UTC. A day-of-month and day-of-week both set means either matches (Vixie rule). An expression that can never fire is refused. Each tick is submitted with an idempotency key made of the handler name, the expression, a hash of the payload, and the tick's time, so several pools sharing one store, each with the same schedule registered, run each tick once. A tick missed while no pool ran is not replayed; the next one runs. |
+| `cron` | Runs `name` on a schedule. Five fields (minute, hour, day of month, month, day of week) or six with seconds first: lists, ranges, steps, month and day names, 0 or 7 for Sunday, and `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`; at most 256 bytes of ASCII. Evaluated in UTC. A day-of-month and day-of-week both set means either matches (Vixie rule). An expression that can never fire is refused, and so are an unknown handler, a payload over the limit, and a pool that is shutting down (`CronError::Submit`); a pool holds at most 65,536 schedules (`CronError::TooMany`). A tick never runs before its second begins by the wall clock; a clock set back never runs a tick twice; a schedule several ticks behind (the clock set forward, or a lane that stayed full) runs once, then goes on from its next tick after the present. While any schedule waits, the timer reads the wall clock at least once a second, so a tick runs at most about a second late after a clock step. `unschedule` stops a schedule: no tick of it is submitted after it returns, and one already submitted still runs. Each tick is submitted with an idempotency key made of the handler name, the expression, a hash of the payload, and the tick's time, so several pools sharing one store, each with the same schedule registered, run each tick once. A tick missed while no pool ran is not replayed; the next one runs. |
 | `cancel` | Cancels a job that has not started. A job that already started is not interrupted; the result says which (`Cancelled::NotStarted`, `Cancelled::AlreadyRunning`, `Cancelled::AlreadyDone`). |
 | `health` | A snapshot of the pool, lanes, workers, and controller. Never blocks the job path. |
 | `shutdown` | Stops accepting jobs, then drains: workers keep running jobs that are already due, in lane order, until none is left or `deadline` passes. Jobs not started by then (and delayed jobs not yet due) go back to the store, which for the memory store means they end with the pool; the report lists them, so a caller can keep them. Joins every worker. A handler still running at the deadline is reported as abandoned (its result will be fenced off). Calling it from inside a handler returns `ShutdownError::FromHandler`. |
 
 ```rust
 pub struct JobId(/* 16 bytes, opaque */);
-pub struct ScheduleId(/* u64, local to the pool */);
+pub struct ScheduleId(/* u64, local to the pool, never reused by it; Display prints the number */);
 pub enum Cancelled { NotStarted, AlreadyRunning, AlreadyDone }
 
 impl JobId {
@@ -332,7 +332,7 @@ Every error type is `#[non_exhaustive]`, implements `std::error::Error`, and nam
 | `Error` | `Build(BuildError)`, `Register(RegisterError)`, `Submit(SubmitError)`, `Shutdown(ShutdownError)`, `Os(std::io::Error)` |
 | `SubmitError` | `Full { lane }` (wait and retry, or raise `lane_capacity`), `TooLarge { size, limit }`, `UnknownHandler { name }`, `Duplicate { existing }` (the job holding the key; the key itself is not echoed back, since it can be sensitive), `Quota { tenant }`, `DelayedFull { limit }` (the pool holds its limit of delayed jobs and retries; wait, or raise `delayed_capacity`, D-040), `ShuttingDown`, `Store(StoreError)` |
 | `RegisterError` | `AlreadyRegistered { name }`, `InvalidName { name }`, `IsolationUnavailable`, `TooMany { limit }` (1,024 handlers per pool, D-039) |
-| `CronError` | `Parse { at, reason }`, `NeverFires`, `UnknownSchedule` |
+| `CronError` | `Parse { at, reason }`, `NeverFires`, `UnknownSchedule`, `TooMany { limit }`, `Submit(SubmitError)` |
 | `CancelError` | `UnknownJob`, `Store(StoreError)` |
 | `LeaseError` | `Expired` (the job was handed to another worker; stop and return) |
 | `ReplayError` | `NotInDlq`, `Store(StoreError)`, `Submit(SubmitError)` (the lane is full or the pool is shutting down; the job stays in the DLQ) |
@@ -482,6 +482,8 @@ Proposed; each is confirmed or changed by measurement in `0.2.0`.
 | dedupe window | 24 h, bounded entries | covers a day of client retries |
 | lease | 30 s, extendable | long enough for most handlers, short enough to repair a stuck one quickly |
 | DLQ | 1,048,576 entries | bounded; oldest go to the event sink first |
+| cron schedules | 65,536 per pool | bounded; far more than any one service registers |
+| cron wall-clock recheck | 1 s while a schedule waits; none without one | bounds lateness after a clock step; about 36 us of timer CPU per check (D-043) until I-49 |
 | controller sampling | 50 ms while jobs run, parked when idle | the I-21 simulation: 1 reversal per load step at 50 ms against 3 to 4.5 at 5 ms, with no queueing in either; zero idle wakeups (W-05) *(pending W-12 on R1)* |
 
 ---
