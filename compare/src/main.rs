@@ -32,10 +32,12 @@ mod sim_controller;
 mod sim_repair;
 // Experiment I-33: sleep lateness by primitive.
 mod sleep_probe;
+// Experiment I-34: wake latency by primitive.
 mod stats;
 mod stress;
 mod survey;
 mod sys;
+mod wake_probe;
 mod workers;
 
 use std::time::Duration;
@@ -131,6 +133,7 @@ fn main() {
             "I-24" => i24(&o, &mut report),
             "I-28" => i28(&o, &mut report),
             "I-33" => i33(&o, &mut report),
+            "I-34" => i34(&o, &mut report),
             "I-43" => i43(&o, &mut report),
             "D-02" => d02(&o, &mut report),
             "I-17" => i17(&o, &mut report),
@@ -1170,6 +1173,29 @@ fn i33(o: &Opts, r: &mut Report) {
         let h = sleep_probe::lateness(m, n, min, max);
         let mut row = Row::latency("I-33", v.clone(), name, 1, &[h]).info();
         row.metric = "wake lateness".into();
+        r.push(row);
+    }
+}
+
+/// Experiment I-34 (dev/RESEARCH.md): how long a parked thread takes to run
+/// after a wake, by primitive, and what the wake call costs the waker. Not a
+/// gated suite.
+fn i34(o: &Opts, r: &mut Report) {
+    let n = if o.quick { 2_000 } else { 20_000 };
+    for (m, name) in wake_probe::Method::all() {
+        if !o.wants(name) {
+            continue;
+        }
+        let v = match m {
+            wake_probe::Method::SpinThenPark => format!("{n} wakes after 0 to 100 us"),
+            _ => format!("{n} wakes after 100 to 500 us"),
+        };
+        let (lat, call) = wake_probe::probe(m, n);
+        let mut row = Row::latency("I-34", v.clone(), name, 1, &[lat]).info();
+        row.metric = "wake to running".into();
+        r.push(row);
+        let mut row = Row::latency("I-34", v, name, 1, &[call]).info();
+        row.metric = "waker's call".into();
         r.push(row);
     }
 }
