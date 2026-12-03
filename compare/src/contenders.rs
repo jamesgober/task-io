@@ -340,6 +340,17 @@ macro_rules! for_each_contender {
             if ($filter)(<$c as $crate::contenders::Contender>::NAME) $body
         }
         {
+            // Experiment (dev/RESEARCH.md I-05, I-34): proto-ring with the
+            // spin tuned from arrival gaps.
+            type $c = $crate::proto::ProtoRingSpin;
+            if ($filter)(<$c as $crate::contenders::Contender>::NAME) $body
+        }
+        {
+            // Experiment (I-05): the same spin beside the wake protocol.
+            type $c = $crate::proto::ProtoRingSpinFree;
+            if ($filter)(<$c as $crate::contenders::Contender>::NAME) $body
+        }
+        {
             // Experiment (dev/RESEARCH.md I-35, I-03): proto-ring's pool on
             // per-submitter rings.
             type $c = $crate::proto::ProtoShards;
