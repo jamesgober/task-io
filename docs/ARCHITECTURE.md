@@ -61,7 +61,8 @@ Every step is bounded. A token mismatch at `complete`, `retry`, or `dead_letter`
 ## 4. Workers and parking
 
 - A worker loops: take a batch from its lane choice, run each job, write its health record (plain relaxed stores, its own cache line), repeat.
-- With nothing to do, it announces itself idle (one bit in an idle mask), re-checks the lanes, then parks on its own word through `futex` / `WaitOnAddress` / `os_sync_wait_on_address` *(pending I-04, I-34)*. A submitter that sees idle bits after publishing wakes exactly one worker. The announce, re-check, and wake are ordered with sequentially consistent fences, so no wakeup is lost (loom model required).
+- **Adaptive spin** *(I-05: adopted, pending the gated run and the loom model)*: each worker keeps its own average of how long it waited for its next job (read on its idle path only; nothing is added to submit). While that average is under the spin cap (default 200 us, configurable), one worker at a time spins for up to twice it before parking, holding the searching count so a submit does not also wake a parked worker. Cost, measured on R1: about one core (0.92) while jobs arrive 100 us apart, none once gaps pass the cap; an idle pool still uses no CPU. Gain: W-02's idle loop p99 0.6 to 4.9 us against 13.8 to 17 us for the competitors, which is the OS wake time (I-34).
+- With nothing to do, it announces itself idle (one bit in an idle mask), re-checks the lanes, then parks through `std::thread::park` (I-34: parking on the word directly gained nothing on Windows; Linux pending). A submitter that sees idle bits after publishing wakes exactly one worker, unless a worker is already searching. The announce, re-check, and wake are ordered with sequentially consistent fences, so no wakeup is lost (loom model required).
 - Placement: workers are pinned or hinted to core complexes so a lane's workers share an L3 when the load fits *(pending I-05, I-06)*.
 
 ## 5. The controller

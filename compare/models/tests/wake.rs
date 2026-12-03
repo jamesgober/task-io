@@ -63,3 +63,54 @@ fn leak_on_recheck_deadlocks() {
     assert!(!out.status.success(), "the variant without the fix passed");
     assert!(text.contains("deadlock"), "no deadlock reported:\n{text}");
 }
+
+#[test]
+fn spinner_two_workers_two_jobs() {
+    model(|| run_model(Variant::Spinner, 2, 2));
+}
+
+#[test]
+fn spinner_two_workers_three_jobs() {
+    model(|| run_model(Variant::Spinner, 2, 3));
+}
+
+#[test]
+fn spinner_three_workers_two_jobs() {
+    model_bounded(2, || run_model(Variant::Spinner, 3, 2));
+}
+
+const RUN_SPIN_LEAK: &str = "TASK_IO_MODELS_RUN_SPIN_LEAK";
+
+/// The spinner variant that keeps the searching count after taking a job;
+/// only does work in the child process of `spin_leak_deadlocks`.
+#[test]
+fn spin_leak_model() {
+    if std::env::var_os(RUN_SPIN_LEAK).is_some() {
+        model(|| run_model(Variant::SpinLeak, 2, 3));
+    }
+}
+
+/// The extended model must catch the spinner's own bug class: a count that
+/// is never handed back leaves a job queued with every thread parked.
+#[test]
+fn spin_leak_deadlocks() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "spin_leak_model", "--test-threads=1"])
+        .env(RUN_SPIN_LEAK, "1")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "the spinner that leaks its count passed"
+    );
+    assert!(
+        text.contains("deadlock"),
+        "no deadlock reported:
+{text}"
+    );
+}

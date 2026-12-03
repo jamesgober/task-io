@@ -129,6 +129,7 @@ fn main() {
             "W-13" => w13(&o, &mut report),
             "D-01" => d01(&o, &mut report),
             "I-07" => i07(&o, &mut report),
+            "I-05" => i05(&o, &mut report),
             "I-21" => i21(&o, &mut report),
             "I-24" => i24(&o, &mut report),
             "I-28" => i28(&o, &mut report),
@@ -871,6 +872,54 @@ fn i07(o: &Opts, r: &mut Report) {
         .map(|_| proto_wheel::micro_heap(n, window, step))
         .collect();
     rows(r, "binary-heap", res);
+}
+
+/// Experiment I-05 (dev/RESEARCH.md): what the adaptive spin costs in CPU.
+/// W-02's idle loop (one job, then a gap, 4 workers) with the process's CPU
+/// time per second of wall time, at a gap under `SPIN_CAP` and one over it.
+/// The submitter busy-waits through each gap, so every row includes about
+/// one core of harness CPU; the difference between rows is the pool's.
+fn i05(o: &Opts, r: &mut Report) {
+    let samples = if o.quick { 20_000 } else { 100_000 };
+    for gap_us in [100u64, 1_000] {
+        let v = format!("W-02 idle loop, {samples} samples, {gap_us} us gaps, 4 workers");
+        for_each_contender!(
+            |n: &str| [
+                "crossbeam-bounded",
+                "tokio-blocking",
+                "proto-ring",
+                "proto-ring-spin",
+                "proto-ring-spin-free"
+            ]
+            .contains(&n)
+                && o.wants(n),
+            |C| {
+                let c0 = sys::process_cpu_time();
+                let t0 = std::time::Instant::now();
+                let h = workers::w02_idle::<C>(4, samples, Duration::from_micros(gap_us));
+                let wall = t0.elapsed().as_secs_f64();
+                let c1 = sys::process_cpu_time();
+                if let (Some(a), Some(b)) = (c0, c1) {
+                    let ms = (b - a).as_secs_f64() * 1000.0 / wall;
+                    r.push(
+                        Row::single(
+                            "I-05",
+                            v.clone(),
+                            C::NAME,
+                            4,
+                            "CPU per second of run",
+                            "ms",
+                            ms,
+                        )
+                        .info(),
+                    );
+                }
+                let mut row = Row::latency("I-05", v.clone(), C::NAME, 4, &[h]).info();
+                row.metric = "submit-to-start latency".into();
+                r.push(row);
+            }
+        );
+    }
 }
 
 /// Experiment I-21 (dev/RESEARCH.md): control laws for the controller on

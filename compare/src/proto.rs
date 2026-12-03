@@ -16,6 +16,17 @@
 //! - I-05: a short spin, then yields, before a worker parks;
 //! - I-27: per-worker health counters written with plain relaxed stores.
 //!
+//! `proto-ring-spin` is proto-ring with I-05's spin tuned from arrival gaps:
+//! each worker keeps its own average of how long it waited for its next job
+//! (read on its idle path only, nothing on submit); while that average is
+//! under `SPIN_CAP`, one worker at a time spins for up to twice it before
+//! parking, holding the searching count so a submit does not also wake a
+//! parked worker. The cost is at most one core while jobs arrive that often;
+//! once they stop, the spinner parks within one window, so an idle pool still
+//! uses no CPU (W-05). The wake protocol changes (the spinner takes the
+//! searching count), so task-io's version would need the loom model extended
+//! first.
+//!
 //! `proto-shards` is the same pool on a different queue (I-35, and the
 //! submitter half of I-03): the lane's slots are split into `SHARDS` rings,
 //! each submitting thread gets its own ring (round robin on first use), and
@@ -319,7 +330,17 @@ struct Shared<Q> {
     threads: Vec<Thread>,
     health: Box<[Health]>,
     stop: AtomicBool,
+    /// I-05 adaptive spin: off when false.
+    adaptive: bool,
+    /// The spinner holds the searching count (so a submit wakes nobody
+    /// while it spins) when true; when false it spins beside the wake
+    /// protocol, claiming a separate flag so one worker spins at a time.
+    spin_holds_search: bool,
+    spinner: AtomicBool,
 }
+
+/// The longest gap an adaptive spinner waits through (proto-ring-spin).
+const SPIN_CAP: std::time::Duration = std::time::Duration::from_micros(200);
 
 struct Pool<Q> {
     shared: Arc<Shared<Q>>,
@@ -327,6 +348,8 @@ struct Pool<Q> {
 }
 
 pub struct ProtoRing(Pool<Ring>);
+pub struct ProtoRingSpin(Pool<Ring>);
+pub struct ProtoRingSpinFree(Pool<Ring>);
 pub struct ProtoShards(Pool<Shards>);
 
 pub const PROTO_CAPACITY: usize = 65_536;
@@ -414,18 +437,95 @@ fn spin_for_job<Q: JobQueue>(shared: &Shared<Q>, cursor: &mut usize) -> Option<S
     None
 }
 
+/// I-05 adaptive: if this worker's recent waits for work were short, take
+/// the searching count (only when nobody holds it, so one worker spins at a
+/// time) and spin for up to twice the average wait. Returns a job, or None
+/// after giving the count back and re-checking the queue.
+fn long_spin<Q: JobQueue>(
+    shared: &Shared<Q>,
+    cursor: &mut usize,
+    avg_wait: std::time::Duration,
+) -> Option<SmallJob> {
+    if avg_wait > SPIN_CAP {
+        return None;
+    }
+    let hold = shared.spin_holds_search;
+    let claimed = if hold {
+        shared
+            .searching
+            .0
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+    } else {
+        shared
+            .spinner
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    };
+    if !claimed {
+        return None;
+    }
+    let until = std::time::Instant::now() + (avg_wait * 2).min(SPIN_CAP);
+    let mut n = 0u32;
+    loop {
+        if let Some(job) = shared.queue.pop(cursor) {
+            if hold {
+                shared.stop_searching();
+            } else {
+                shared.spinner.store(false, Ordering::Release);
+            }
+            return Some(job);
+        }
+        n = n.wrapping_add(1);
+        if n.is_multiple_of(64)
+            && (std::time::Instant::now() >= until || shared.stop.load(Ordering::Acquire))
+        {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    if !hold {
+        shared.spinner.store(false, Ordering::Release);
+        return None;
+    }
+    // Give the count back, then re-check, as a woken worker that found
+    // nothing does.
+    shared.searching.0.fetch_sub(1, Ordering::SeqCst);
+    fence(Ordering::SeqCst);
+    shared.queue.pop(cursor)
+}
+
 fn worker<Q: JobQueue>(shared: Arc<Shared<Q>>, me: usize) {
     let bit = 1u64 << me;
     let mut cursor = me;
     // Woken workers start out searching (the waker counted them).
     let mut searching = false;
+    // I-05 adaptive: this worker's average wait for its next job, and when
+    // the current wait began (worker-local, read only on the idle path).
+    let mut avg_wait = SPIN_CAP * 4;
+    let mut idle_since: Option<std::time::Instant> = None;
     loop {
         while let Some(job) = shared.queue.pop(&mut cursor) {
             if searching {
                 searching = false;
                 shared.stop_searching();
             }
+            if let Some(t) = idle_since.take() {
+                avg_wait = (avg_wait * 7 + t.elapsed()) / 8;
+            }
             run_one(&shared, me, job);
+        }
+        if shared.adaptive {
+            if idle_since.is_none() {
+                idle_since = Some(std::time::Instant::now());
+            }
+            if !searching && let Some(job) = long_spin(&shared, &mut cursor, avg_wait) {
+                if let Some(t) = idle_since.take() {
+                    avg_wait = (avg_wait * 7 + t.elapsed()) / 8;
+                }
+                run_one(&shared, me, job);
+                continue;
+            }
         }
         if let Some(job) = spin_for_job(&shared, &mut cursor) {
             if searching {
@@ -475,7 +575,7 @@ fn worker<Q: JobQueue>(shared: Arc<Shared<Q>>, me: usize) {
 }
 
 impl<Q: JobQueue> Pool<Q> {
-    fn start(workers: usize, queue: Q) -> Self {
+    fn start(workers: usize, queue: Q, adaptive: bool, spin_holds_search: bool) -> Self {
         assert!(
             (1..=64).contains(&workers),
             "prototype supports 1 to 64 workers"
@@ -508,6 +608,9 @@ impl<Q: JobQueue> Pool<Q> {
                 })
                 .collect(),
             stop: AtomicBool::new(false),
+            adaptive,
+            spin_holds_search,
+            spinner: AtomicBool::new(false),
         });
         let _ = shared_slot.set(shared.clone());
         ready.wait();
@@ -550,12 +653,12 @@ impl<Q: JobQueue> Pool<Q> {
 }
 
 macro_rules! proto_contender {
-    ($ty:ident, $name:literal, $queue:expr) => {
+    ($ty:ident, $name:literal, $queue:expr, $adaptive:expr, $hold:expr) => {
         impl Contender for $ty {
             const NAME: &'static str = $name;
 
             fn start(workers: usize) -> Self {
-                Self(Pool::start(workers, $queue))
+                Self(Pool::start(workers, $queue, $adaptive, $hold))
             }
 
             fn spawn<F: FnOnce() + Send + 'static>(&self, f: F) {
@@ -578,5 +681,31 @@ macro_rules! proto_contender {
     };
 }
 
-proto_contender!(ProtoRing, "proto-ring", Ring::new(PROTO_CAPACITY));
-proto_contender!(ProtoShards, "proto-shards", Shards::new(PROTO_CAPACITY));
+proto_contender!(
+    ProtoRing,
+    "proto-ring",
+    Ring::new(PROTO_CAPACITY),
+    false,
+    false
+);
+proto_contender!(
+    ProtoRingSpin,
+    "proto-ring-spin",
+    Ring::new(PROTO_CAPACITY),
+    true,
+    true
+);
+proto_contender!(
+    ProtoRingSpinFree,
+    "proto-ring-spin-free",
+    Ring::new(PROTO_CAPACITY),
+    true,
+    false
+);
+proto_contender!(
+    ProtoShards,
+    "proto-shards",
+    Shards::new(PROTO_CAPACITY),
+    false,
+    false
+);
