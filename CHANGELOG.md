@@ -55,6 +55,12 @@
   that drains and reports returned and abandoned jobs (PLAN D-039).
 - `RegisterError::TooMany`, `BuildError::Threads`, and
   `ReplayError::Submit`.
+- Delayed jobs: `Pool::submit_after` and `Pool::submit_at`, which never run
+  a job early, `submit_at` not even when the system clock is set back.
+  Delayed submits and retries reach the timer through lock-free intakes
+  (RESEARCH I-43); `Builder::delayed_capacity` bounds how many wait at once
+  (default 1,048,576), with `SubmitError::DelayedFull` and
+  `BuildError::DelayedCapacity` (PLAN D-040).
 
 ---
 

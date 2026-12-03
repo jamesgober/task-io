@@ -4,9 +4,11 @@
 //! Under `--cfg loom` the atomics come from loom, so the models in each
 //! file's `loom_tests` explore every interleaving within loom's bounds.
 
+mod intake;
 mod ring;
 mod wake;
 
+pub(crate) use intake::Intake;
 pub(crate) use ring::Ring;
 pub(crate) use wake::{Waiter, Wake};
 

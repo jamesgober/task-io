@@ -125,6 +125,13 @@ pub enum SubmitError {
         /// The tenant.
         tenant: String,
     },
+    /// The pool already holds its limit of delayed jobs and retries, and
+    /// none fell due before the job's deadline. Wait and retry, or raise
+    /// [`Builder::delayed_capacity`](crate::Builder::delayed_capacity).
+    DelayedFull {
+        /// The limit.
+        limit: usize,
+    },
     /// The pool is shutting down and accepts no more jobs.
     ShuttingDown,
     /// The store failed; see the cause for whether a retry can help.
@@ -152,6 +159,10 @@ impl fmt::Display for SubmitError {
             SubmitError::Quota { tenant } => write!(
                 f,
                 "tenant {tenant:?} has its quota of queued jobs; retry later or raise the quota"
+            ),
+            SubmitError::DelayedFull { limit } => write!(
+                f,
+                "the pool already holds {limit} delayed jobs and retries, its limit; retry later or raise delayed_capacity"
             ),
             SubmitError::ShuttingDown => write!(f, "the pool is shutting down and accepts no jobs"),
             SubmitError::Store(e) => write!(f, "the store refused the job: {e}"),
@@ -399,8 +410,10 @@ pub enum BuildError {
         /// The lane.
         lane: String,
     },
-    /// A lane capacity of zero.
+    /// A lane capacity of zero, or above 16,777,216.
     LaneCapacity,
+    /// A delayed capacity below 1,024 or above 16,777,216.
+    DelayedCapacity,
     /// A payload limit of zero, or one above what the store accepts.
     PayloadLimit,
     /// A retry policy that cannot work.
@@ -427,9 +440,14 @@ impl fmt::Display for BuildError {
                     "lane {lane:?} has weight 0; give it a weight of 1 or more"
                 )
             }
-            BuildError::LaneCapacity => {
-                write!(f, "lane capacity 0; give it room for at least 1 job")
-            }
+            BuildError::LaneCapacity => write!(
+                f,
+                "lane capacity is 0 or above 16,777,216 jobs; pick one in that range"
+            ),
+            BuildError::DelayedCapacity => write!(
+                f,
+                "delayed capacity is below 1,024 or above 16,777,216 jobs; pick one in that range"
+            ),
             BuildError::PayloadLimit => write!(
                 f,
                 "payload limit is 0 or above what the store accepts; pick a limit inside the store's"
@@ -634,6 +652,11 @@ mod tests {
                 "quota",
                 false,
             ),
+            (
+                Box::new(SubmitError::DelayedFull { limit: 1024 }),
+                "delayed_capacity",
+                false,
+            ),
             (Box::new(SubmitError::ShuttingDown), "shutting down", false),
             (
                 Box::new(SubmitError::Store(StoreError::Full)),
@@ -695,7 +718,16 @@ mod tests {
                 "weight 0",
                 false,
             ),
-            (Box::new(BuildError::LaneCapacity), "capacity 0", false),
+            (
+                Box::new(BuildError::LaneCapacity),
+                "lane capacity is 0",
+                false,
+            ),
+            (
+                Box::new(BuildError::DelayedCapacity),
+                "delayed capacity is below",
+                false,
+            ),
             (Box::new(BuildError::PayloadLimit), "payload limit", false),
             (
                 Box::new(BuildError::Retries { reason: "r" }),
