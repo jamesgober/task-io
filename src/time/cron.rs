@@ -473,6 +473,15 @@ mod tests {
     }
 
     #[test]
+    fn a_tick_more_than_an_hour_off_is_found() {
+        // Found by the seconds proptest under Miri: 01:00:24 on 1993-10-31,
+        // and the next tick is 03:00:00 the same day.
+        let c = Cron::parse("* 0-6 21,0,3 * * *").unwrap();
+        assert_eq!(c.next_after(752_029_224), Some(752_036_400));
+        assert_eq!(brute(&c, 752_029_224, 1, 86_400), Some(752_036_400));
+    }
+
+    #[test]
     fn civil_round_trip() {
         for z in [-719_468i64, -1, 0, 1, 11_016, 19_000, 47_482, 2_932_896] {
             let (y, m, d) = civil_from_days(z);
@@ -686,8 +695,15 @@ mod tests {
         ) {
             let e = format!("{s} {m} {h} * * *");
             let c = Cron::parse(&e).unwrap();
+            // Every such expression fires within a day, so the two-day scan
+            // always finds the tick. Miri's one-hour scan can miss one that
+            // is further off (hours "21,0,3"): then the tick must lie past it.
             let horizon = if cfg!(miri) { 3_600 } else { 2 * 86_400 };
-            prop_assert_eq!(c.next_after(after), brute(&c, after, 1, horizon), "{:?} after {}", e, after);
+            match (c.next_after(after), brute(&c, after, 1, horizon)) {
+                (fast, Some(s)) => prop_assert_eq!(fast, Some(s), "{:?} after {}", e, after),
+                (Some(f), None) => prop_assert!(cfg!(miri) && f > after + horizon, "{:?} after {}: {}", e, after, f),
+                (None, None) => prop_assert!(false, "{:?} after {}: never fires", e, after),
+            }
         }
 
         /// Hostile input: text from the cron alphabet never panics, and
