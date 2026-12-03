@@ -51,6 +51,18 @@ pub use job::{Fail, JobId, ParseJobIdError};
 pub use pool::{Builder, Dlq, Job, JobBuilder, Pool, ShutdownReport};
 pub use retry::RetryPolicy;
 
+/// Entry points for the fuzz targets in `fuzz/`, built only under
+/// `--cfg fuzzing` (which `cargo fuzz` sets). Not part of the API.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    /// Parses `expr` as a cron expression and checks its next fire times
+    /// after `after`: `Err` describes a broken invariant.
+    pub fn cron(expr: &str, after: i64) -> Result<(), String> {
+        crate::time::cron_check(expr, after)
+    }
+}
+
 /// Crate version string, populated by Cargo at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

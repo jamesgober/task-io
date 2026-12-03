@@ -1,0 +1,24 @@
+# Fuzz targets for task-io's parsers (dev/PLAN.md section 9). Run with
+# `cargo +nightly fuzz run cron` from the repository root. Its own
+# workspace, never a dependency of task-io, and not published.
+[package]
+name = "task-io-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+task-io = { path = ".." }
+
+[[bin]]
+name = "cron"
+path = "fuzz_targets/cron.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

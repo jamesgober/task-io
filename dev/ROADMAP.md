@@ -56,7 +56,7 @@ Exit: W, D, R, and K benchmarks pass the gate on R1 and R2 (W-12, W-13, W-14 inc
 - [ ] Lanes with weights, deficit round robin, aging, tenant quotas.
 - [ ] `Pool`, `Builder`, `register`, `submit`, `try_submit`, `submit_after`, `submit_at`, `cron`, the job builder, `health`.
 - [x] Back-pressure with a deadline. (`submit` waits for room up to the job's deadline, 1 s by default, then `SubmitError::Full`; `try_submit` never waits; D-041. Admission by expected wait, I-29, is a separate experiment.)
-- [ ] Timer wheel for delayed jobs; cron parser (fuzz target first) and next-fire, with DST and leap-day tests.
+- [ ] Timer wheel for delayed jobs; cron parser (fuzz target first) and next-fire, with DST and leap-day tests. (Wheel, parser, next fire, leap-day tests, and the fuzz target done, D-040 and D-042; DST tests wait on a time-zone option, which the `0.3.0` API does not have: it evaluates in UTC.)
 - [ ] Failure classification, retries with backoff and full jitter, retry budgets, circuit breakers.
 - [x] DLQ with attempt history; inspection and replay.
 - [ ] Idempotency keys and the dedupe window.
@@ -65,7 +65,7 @@ Exit: W, D, R, and K benchmarks pass the gate on R1 and R2 (W-12, W-13, W-14 inc
 - [ ] `EventSink`, job and worker events, per-worker counters, histograms; a full DLQ hands its evicted oldest entry to the sink (PLAN 5.15; until then it is dropped, D-039).
 - [ ] `sim` feature: deterministic clock, interleaving, load patterns, store faults.
 - [ ] Shutdown with deadline. (Done for the pool without a store, D-039; unstarted jobs go back to the store with the store integration.)
-- [ ] CI adds: Miri job (nightly), loom job, ThreadSanitizer and AddressSanitizer jobs (Linux nightly), benches compile and run in test mode, simulation seeds job, cron fuzz smoke run.
+- [ ] CI adds: Miri job (nightly), loom job, ThreadSanitizer and AddressSanitizer jobs (Linux nightly), benches compile and run in test mode, simulation seeds job, cron fuzz smoke run. (Miri, loom, and the cron fuzz smoke run are in.)
 - [ ] Examples `01_quick_start.rs` to at least `06_*.rs` (05 = the web stack's jobs, 06 = watching the controller react to a load step).
 - [ ] `docs/PERFORMANCE.md` and `docs/PLATFORM-NOTES.md` started.
 
