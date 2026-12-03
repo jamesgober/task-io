@@ -341,37 +341,47 @@ Traits for crate authors. task-io depends on none of their implementations (PLAN
 // are opaque, lanes are named, and every call returns within the store's
 // own `call_timeout`.
 pub trait Store: Send + Sync + 'static {
-    /// Applies a batch of transitions in order and returns once every one is
-    /// applied (memory) or on stable storage (durable). One outcome per
-    /// transition; an `Err` means the store itself failed and none of the
-    /// batch can be assumed applied (a retry of the same batch must be safe:
-    /// `Put` is keyed by its id, and the token checks make the rest
-    /// idempotent).
-    fn apply(&self, batch: &[Transition], outcomes: &mut Vec<Outcome>) -> Result<(), StoreError>;
-    /// Moves up to `max` due, pending jobs of `lane` to leased, each with a
-    /// fresh token, and counts the attempt (one step per job).
-    fn lease(&self, lane: &str, now_ms: u64, max: usize, out: &mut Vec<Leased>) -> Result<(), StoreError>;
-    /// After a restart: every non-terminal job, leased ones back to pending.
-    fn recover(&self, each: &mut dyn FnMut(JobRecord)) -> Result<RecoveryReport, StoreError>;
+    /// Applies a batch of transitions in order, at wall-clock time `now_ms`,
+    /// and returns once every one is applied (memory) or on stable storage
+    /// (durable). One outcome per transition; an `Err` means the store itself
+    /// failed and none of the batch can be assumed applied (a retry of the
+    /// same batch must be safe: `Put` is keyed by its id, and the token
+    /// checks make the rest idempotent).
+    fn apply(&self, now_ms: u64, batch: &[Transition], outcomes: &mut Vec<Outcome>) -> Result<(), StoreError>;
+    /// Leases up to `max` pending jobs of `lane` that are due at `now_ms`,
+    /// and jobs whose lease lapsed, to `owner` until `until_ms`, each with a
+    /// fresh token, counting the attempt (one step per job). Used by the
+    /// feeder of a shared store (ARCHITECTURE 2.1).
+    fn lease(&self, lane: &str, now_ms: u64, max: usize, owner: Owner, until_ms: u64, out: &mut Vec<Leased>) -> Result<(), StoreError>;
+    /// After a restart: every non-terminal job, with `owner`'s leases
+    /// returned to pending; other owners' leases are left until they lapse.
+    fn recover(&self, owner: Owner, each: &mut dyn FnMut(JobRecord)) -> Result<RecoveryReport, StoreError>;
     /// Dead-lettered jobs after `after` (exclusive), oldest first, up to
     /// `limit`, for `Dlq::list`.
     fn dead(&self, after: Option<JobId>, limit: usize, out: &mut Vec<DeadJob>) -> Result<(), StoreError>;
+    /// Asks to be told when `lane` may have new work, by calling `notify`.
+    /// A store that cannot returns `false` and is polled instead.
+    fn watch(&self, lane: &str, notify: Box<dyn Fn() + Send + Sync>) -> bool { false }
     /// The limits this store enforces (jobs, record size, dedupe window,
-    /// call timeout).
+    /// call timeout) and whether several pools share it.
     fn limits(&self) -> StoreLimits;
 }
 
 #[non_exhaustive]
 pub enum Transition {
-    Put(JobRecord),                                            // pending, or delayed until its time
+    Put { record: JobRecord, lease: Option<Grant> },            // pending (or delayed), or leased to this pool at once
     Complete { id: JobId, token: Token },
-    Retry { id: JobId, token: Token, at_ms: u64, reason: Reason },
-    DeadLetter { id: JobId, token: Token, reason: Reason },
+    Retry { id: JobId, token: Token, at_ms: u64, reason: String },
+    DeadLetter { id: JobId, token: Token, reason: String },
     Expire { id: JobId, token: Token },                        // controller repair: back to pending
+    Extend { id: JobId, token: Token, until_ms: u64 },         // `Job::extend_lease`
     Cancel { id: JobId },
     Replay { id: JobId, new_id: JobId },                       // DLQ: a fresh pending job, history kept
     Discard { id: JobId },                                     // DLQ: removed
 }
+
+pub struct Grant { pub owner: Owner, pub until_ms: u64 }       // a lease taken with the `Put`
+pub struct Owner(/* u64: the pool's instance id */);
 
 pub struct JobRecord {
     pub id: JobId,
@@ -385,10 +395,11 @@ pub struct JobRecord {
     pub tenant: Option<String>,
 }
 
+pub struct Leased { pub record: JobRecord, pub token: Token }
 pub struct Token(/* u64, opaque; only grows per store, across restarts */);
 
 #[non_exhaustive]
-pub enum Outcome { Applied, Stale, Duplicate { existing: JobId }, NotFound, Full, Illegal }
+pub enum Outcome { Applied, Leased { token: Token }, Stale, Duplicate { existing: JobId }, NotFound, Full, Illegal }
 pub trait Sealer: Send + Sync + 'static {
     /// Encrypts and authenticates `plain`, bound to `aad` (the record's job
     /// id and type, so a sealed payload cannot be moved to another record),
@@ -416,6 +427,7 @@ What a store backend can count on, and what it must provide (the contract is in 
 - **Calls are bounded.** A store enforces its own `call_timeout` on every I/O it makes and returns `Timeout` past it. task-io never waits on a store call without a bound: the controller treats a call running past twice the timeout as a stuck worker and replaces it.
 - **Transient failures are retried by task-io**, permanent ones are surfaced: a `submit` whose `Put` fails with a transient error is retried within the job's deadline, then returns `SubmitError::Store`; a worker whose `lease`, `Complete`, or `Retry` fails backs off and tries again, and never ends because of it.
 - **Retries are safe.** A batch that failed may be sent again: `Put` is keyed by the job's id (a second `Put` of the same id returns `Duplicate` naming it), and every other transition is checked against the job's current token, so applying one twice changes nothing.
+- **Dispatch stays local; shared stores are also pulled.** A submit `Put`s the job already leased to its pool and runs it from the pool's own ring; a store several pools share is also polled (or, with `watch`, woken) for jobs others submitted or whose lease lapsed (ARCHITECTURE 2.1).
 - **Nothing in a value points back into task-io.** Records, outcomes, leased jobs, and dead jobs are owned values; ids, tokens, and lane names are plain data a backend can store as bytes and strings.
 - **No store is special.** task-io's memory store, its durable log store, and every adapter (a database, a key-value service, another team's store) implement the same trait and pass the same conformance suite; no backend gets a dedicated path in task-io.
 
