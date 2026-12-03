@@ -23,6 +23,15 @@ pub enum Variant {
     /// section 6): a worker whose idle re-check finds a job does not give back
     /// the search it was counted for, so the count leaks.
     LeakOnRecheck,
+    /// `proto-ring-spin` (RESEARCH I-05): before announcing itself idle, a
+    /// worker that is not searching may take the searching count (only from
+    /// 0, so one spinner at a time) and try the queue a few times; on a job it
+    /// hands the search on (`stop_searching`), otherwise it gives the count
+    /// back, fences, and re-checks.
+    Spinner,
+    /// The spinner without handing the count back when it finds a job: the
+    /// count stays at 1, so every later submit skips its wake.
+    SpinLeak,
 }
 
 pub struct Shared {
@@ -123,6 +132,36 @@ impl Shared {
             }
             if searching {
                 searching = false;
+                self.searching.fetch_sub(1, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+                if self.pop() {
+                    self.run();
+                    continue;
+                }
+            }
+            if matches!(self.variant, Variant::Spinner | Variant::SpinLeak)
+                && self
+                    .searching
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                // The spin: a bounded number of queue checks (loom needs a
+                // finite loop; each yield is a point where others run).
+                let mut got = false;
+                for _ in 0..2 {
+                    if self.pop() {
+                        got = true;
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                if got {
+                    if self.variant == Variant::Spinner {
+                        self.stop_searching();
+                    }
+                    self.run();
+                    continue;
+                }
                 self.searching.fetch_sub(1, Ordering::SeqCst);
                 fence(Ordering::SeqCst);
                 if self.pop() {
