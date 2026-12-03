@@ -53,19 +53,18 @@ impl<const W: usize> Ring<W> {
     }
 
     /// The number of jobs it holds when full.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the health report, which lands with the controller"
-        )
-    )]
     pub(crate) fn capacity(&self) -> usize {
         self.mask + 1
     }
 
     /// Adds a job, or returns `false` if the ring is full.
     pub(crate) fn push(&self, job: &[u64; W]) -> bool {
+        self.push_at(job).is_some()
+    }
+
+    /// As [`push`](Self::push), returning the position the job took (it
+    /// counts every push since the ring was made, wrapping).
+    pub(crate) fn push_at(&self, job: &[u64; W]) -> Option<usize> {
         let mut pos = self.tail.0.load(Ordering::Relaxed);
         loop {
             let cell = &self.cells[pos & self.mask];
@@ -82,12 +81,12 @@ impl<const W: usize> Ring<W> {
                             w.store(*v, Ordering::Relaxed);
                         }
                         cell.seq.store(pos.wrapping_add(1), Ordering::Release);
-                        return true;
+                        return Some(pos);
                     }
                     Err(p) => pos = p,
                 },
                 // The cell still holds the job from one lap ago: full.
-                d if d < 0 => return false,
+                d if d < 0 => return None,
                 // Another producer took `pos`; catch up.
                 _ => pos = self.tail.0.load(Ordering::Relaxed),
             }
@@ -121,6 +120,17 @@ impl<const W: usize> Ring<W> {
                 _ => pos = self.head.0.load(Ordering::Relaxed),
             }
         }
+    }
+
+    /// True when the oldest job is published, so a pop would take it. For a
+    /// ring with one consumer, called by that consumer: unlike
+    /// [`is_empty`](Self::is_empty), a push that has claimed its cell but
+    /// not yet published the job does not count, so the consumer never
+    /// waits on it here; that producer checks for a sleeping consumer after
+    /// it publishes (the intake's wake protocol).
+    pub(crate) fn next_is_ready(&self) -> bool {
+        let pos = self.head.0.load(Ordering::Relaxed);
+        self.cells[pos & self.mask].seq.load(Ordering::SeqCst) == pos.wrapping_add(1)
     }
 
     /// True when no job is waiting. A hint: it can change at once.

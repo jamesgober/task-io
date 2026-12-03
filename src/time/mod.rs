@@ -3,4 +3,4 @@
 
 mod wheel;
 
-pub(crate) use wheel::{Wheel, WheelError};
+pub(crate) use wheel::Wheel;

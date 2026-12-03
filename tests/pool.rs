@@ -476,3 +476,161 @@ fn a_follow_up_job_from_a_handler_runs() {
     eventually("every leaf ran", || done.load(Ordering::Relaxed) == 50);
     pool.shutdown(Duration::from_secs(10)).unwrap();
 }
+
+/// When a delayed job was sent, and its delay.
+type Sent = (Instant, Duration);
+
+#[test]
+fn a_delayed_job_never_runs_before_its_delay() {
+    let jobs: usize = if cfg!(miri) { 12 } else { 400 };
+    let pool = Pool::builder().workers(2..=2).build().unwrap();
+    // Per job: the instant just before its submit, and its delay.
+    let sent: Arc<Mutex<Vec<Option<Sent>>>> = Arc::new(Mutex::new(vec![None; jobs]));
+    let early = Arc::new(AtomicUsize::new(0));
+    let runs = Arc::new(AtomicUsize::new(0));
+    {
+        let (sent, early, runs) = (sent.clone(), early.clone(), runs.clone());
+        pool.register("tick", move |job: &Job| {
+            let now = Instant::now();
+            let mut n = [0u8; 8];
+            n.copy_from_slice(&job.payload()[..8]);
+            let n = u64::from_le_bytes(n) as usize;
+            let entry = sent.lock().map(|s| s[n]).ok().flatten();
+            let (at, delay) = entry.ok_or_else(|| Fail::permanent("ran before it was sent"))?;
+            if now.duration_since(at) < delay {
+                early.fetch_add(1, Ordering::Relaxed);
+            }
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    }
+    for n in 0..jobs {
+        // 0 to 4.9 ms, in steps of 100 us, so jobs share and cross ticks.
+        let delay = Duration::from_micros((n as u64 * 37 % 50) * 100);
+        let at = Instant::now();
+        sent.lock().unwrap()[n] = Some((at, delay));
+        pool.submit_after("tick", delay, &payload(n as u64, 8))
+            .unwrap();
+    }
+    eventually("every delayed job ran", || {
+        runs.load(Ordering::Relaxed) == jobs
+    });
+    assert_eq!(
+        early.load(Ordering::Relaxed),
+        0,
+        "a job ran before its delay"
+    );
+    assert_eq!(pool.dlq().len(), 0);
+    let report = pool.shutdown(Duration::from_secs(10)).unwrap();
+    assert!(report.returned.is_empty() && report.abandoned.is_empty());
+}
+
+#[test]
+fn a_job_at_a_wall_clock_time_never_runs_before_it() {
+    use std::time::SystemTime;
+    let pool = Pool::builder().workers(1..=1).build().unwrap();
+    let ran: Arc<Mutex<Vec<(u64, SystemTime)>>> = Arc::default();
+    {
+        let ran = ran.clone();
+        pool.register("at", move |job: &Job| {
+            let mut n = [0u8; 8];
+            n.copy_from_slice(&job.payload()[..8]);
+            ran.lock()
+                .unwrap()
+                .push((u64::from_le_bytes(n), SystemTime::now()));
+            Ok(())
+        })
+        .unwrap();
+    }
+    let start = SystemTime::now();
+    let times = [
+        start - Duration::from_secs(60), // in the past: runs now
+        start + Duration::from_millis(30),
+        start + Duration::from_millis(5),
+    ];
+    for (n, at) in times.iter().enumerate() {
+        pool.submit_at("at", *at, &payload(n as u64, 8)).unwrap();
+    }
+    eventually("all three ran", || ran.lock().unwrap().len() == 3);
+    for (n, when) in ran.lock().unwrap().iter() {
+        assert!(*when >= times[*n as usize], "job {n} ran before its time");
+    }
+    pool.shutdown(Duration::from_secs(10)).unwrap();
+}
+
+#[test]
+fn delayed_jobs_never_exceed_their_limit_and_shutdown_returns_them() {
+    let pool = Pool::builder()
+        .workers(1..=1)
+        .delayed_capacity(1024)
+        .build()
+        .unwrap();
+    pool.register("later", |_: &Job| Ok(())).unwrap();
+    let hour = Duration::from_secs(3600);
+    let mut ids = Vec::new();
+    let refused = loop {
+        match pool.submit_after("later", hour, b"x") {
+            Ok(id) => ids.push(id),
+            Err(e) => break e,
+        }
+        assert!(ids.len() <= 1024, "accepted past the limit");
+    };
+    assert!(
+        matches!(refused, SubmitError::DelayedFull { limit: 1024 }),
+        "{refused:?}"
+    );
+    assert_eq!(ids.len(), 1024, "the limit is exact");
+    // A plain submit still has room: the delayed limit is its own.
+    pool.submit("later", b"now").unwrap();
+    let report = pool.shutdown(Duration::from_secs(10)).unwrap();
+    let mut returned = report.returned.clone();
+    returned.sort_unstable();
+    ids.sort_unstable();
+    assert_eq!(returned, ids, "every delayed job comes back, once");
+}
+
+#[test]
+fn delayed_jobs_from_many_threads_each_run_once() {
+    let per: u64 = if cfg!(miri) { 6 } else { 2_000 };
+    let threads = 4u64;
+    let pool = Arc::new(Pool::builder().workers(2..=2).build().unwrap());
+    let seen: Arc<Mutex<HashMap<u64, u32>>> = Arc::default();
+    {
+        let seen = seen.clone();
+        pool.register("count", move |job: &Job| {
+            let mut n = [0u8; 8];
+            n.copy_from_slice(&job.payload()[..8]);
+            *seen
+                .lock()
+                .unwrap()
+                .entry(u64::from_le_bytes(n))
+                .or_default() += 1;
+            Ok(())
+        })
+        .unwrap();
+    }
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let pool = pool.clone();
+            s.spawn(move || {
+                for k in 0..per {
+                    let n = t * per + k;
+                    let delay = Duration::from_micros(n % 7 * 300);
+                    // Large and inline payloads both cross the timer.
+                    let len = if n % 3 == 0 { 200 } else { 16 };
+                    pool.submit_after("count", delay, &payload(n, len)).unwrap();
+                }
+            });
+        }
+    });
+    eventually("every job ran", || {
+        seen.lock().unwrap().len() as u64 == threads * per
+    });
+    assert!(
+        seen.lock().unwrap().values().all(|&c| c == 1),
+        "a job ran twice"
+    );
+    let pool = Arc::try_unwrap(pool).ok().unwrap();
+    pool.shutdown(Duration::from_secs(10)).unwrap();
+}

@@ -62,13 +62,10 @@ jobs:
           # its quick size here (a debug build).
           - part: library
             args: --lib
-            flags: ""
           # The pool's tests on its real threads, so Miri's data-race checks
-          # cover the whole job path. Each failed attempt records the wall
-          # clock, which Miri blocks unless isolation is off.
+          # cover the whole job path.
           - part: pool
             args: --test pool
-            flags: -Zmiri-disable-isolation
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
@@ -76,8 +73,12 @@ jobs:
           components: miri, rust-src
       - uses: Swatinem/rust-cache@v2
       - name: Miri
+        # Isolation off: the timer reads the wall clock (`submit_at`, and each
+        # failed attempt's time), which Miri blocks otherwise. Isolation only
+        # makes such reads deterministic; the undefined-behavior and
+        # data-race checks are the same.
         env:
-          MIRIFLAGS: ${{ matrix.flags }}
+          MIRIFLAGS: -Zmiri-disable-isolation
         run: |
           cargo miri setup
           cargo miri test ${{ matrix.args }}

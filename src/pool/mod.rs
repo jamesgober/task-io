@@ -1,11 +1,11 @@
 //! The pool: register handlers, submit jobs, workers run them, failures are
 //! retried with backoff or dead-lettered, and shutdown drains.
 //!
-//! This is the first slice of the `0.3.0` pipeline: one lane, a fixed
-//! worker count, retries, the dead-letter queue, and shutdown with a
-//! deadline. Lanes with weights, delayed submits, cron, keys, leases,
-//! events, health, and the controller that scales and repairs workers come
-//! in later changes (`dev/ROADMAP.md`).
+//! So far the `0.3.0` pipeline has one lane, a fixed worker count, delayed
+//! submits, retries, the dead-letter queue, and shutdown with a deadline.
+//! Lanes with weights, cron, keys, leases, events, health, and the
+//! controller that scales and repairs workers come in later changes
+//! (`dev/ROADMAP.md`).
 
 mod builder;
 mod cell;
@@ -36,7 +36,7 @@ use cell::{Body, INLINE, WORDS, Words};
 use dlq::{Dead, DeadLetters};
 use payload::Payloads;
 use registry::Registry;
-use timer::Timer;
+use timer::{Held, Timer};
 use worker::{ON_POOL_THREAD, Record};
 
 /// Accepting and running jobs.
@@ -246,24 +246,21 @@ impl Shared {
                 .saturating_add(u64::try_from(delay.as_micros()).unwrap_or(u64::MAX));
             let payload = job.take_payload();
             let words = self.encode(job.id(), job.handler(), job.attempt() + 1, payload);
-            match self.timer.schedule(due, words) {
-                Ok(()) => {
-                    lock(&self.history)
-                        .entry(job.id())
-                        .or_default()
-                        .push(attempt);
-                    return;
-                }
-                Err(words) => {
-                    // The timer is full: dead-letter rather than lose the job
-                    // or retry it at once.
-                    let payload = self.payload_of(&words);
-                    let mut attempts = lock(&self.history).remove(&job.id()).unwrap_or_default();
-                    attempts.push(attempt);
-                    self.dead_letter(job, attempts, "the retry queue was full".into(), payload);
-                    return;
-                }
+            // The attempt is recorded before the retry is filed: with a short
+            // backoff the retry can run, and fail again, at once.
+            lock(&self.history)
+                .entry(job.id())
+                .or_default()
+                .push(attempt);
+            if self.file_delayed(&timer::entry(due, 0, &words), Some(self.submit_wait)) {
+                return;
             }
+            // The timer stayed full: dead-letter rather than lose the job,
+            // retry it at once, or hold the worker longer.
+            let payload = self.payload_of(&words);
+            let attempts = lock(&self.history).remove(&job.id()).unwrap_or_default();
+            self.dead_letter(job, attempts, "the retry queue was full".into(), payload);
+            return;
         }
         let mut attempts = lock(&self.history).remove(&job.id()).unwrap_or_default();
         let final_reason = attempt.reason.clone();
@@ -314,26 +311,122 @@ impl Shared {
     }
 
     /// The timer thread's body.
-    fn run_timer(&self) {
+    /// The timer thread's body. Returns the jobs it still holds when the
+    /// pool stops, for shutdown's report.
+    fn run_timer(&self) -> Vec<Words> {
         ON_POOL_THREAD.with(|c| c.set(true));
-        self.timer.attach(std::thread::current());
+        let mut held = Held::new(self.timer.wheel_capacity());
         let mut due = Vec::new();
         while self.state() != STOPPING {
-            let now = self.now_tick();
-            let next = self.timer.take_due(now, &mut due);
-            for w in due.drain(..) {
-                if self.push(&w, Some(Duration::MAX)).is_err() {
-                    // Stopping: shutdown reports it as returned.
-                    self.hand_back(w);
+            let room = held.fill(&self.timer);
+            let next = held.take_due(self.now_tick(), &mut due);
+            if !due.is_empty() {
+                for w in due.drain(..) {
+                    if self.push(&w, Some(Duration::MAX)).is_err() {
+                        // Stopping: shutdown reports it as returned.
+                        self.hand_back(w);
+                    }
                 }
+                // Time passed while pushing: look again before sleeping.
+                continue;
             }
+            // With the wheel full, entries left in the intake must wait for
+            // room, so they do not keep the timer awake.
+            if !self.timer.sleep_toward(next) && room {
+                continue;
+            }
+            let now = self.now_tick();
             match next {
                 Some(t) if t > now => std::thread::park_timeout(Duration::from_micros(t - now)),
                 Some(_) => {}
                 None => std::thread::park(),
             }
         }
+        held.into_jobs()
     }
+
+    /// Hands a delayed job or retry to the timer, waiting up to `wait` for
+    /// room (the timer is woken each time it is found full). Gives up early
+    /// only when the pool stops.
+    fn file_delayed(&self, e: &timer::Entry, wait: Option<Duration>) -> bool {
+        if self.timer.submit(e) {
+            return true;
+        }
+        let Some(wait) = wait else {
+            return false;
+        };
+        let deadline = Instant::now().checked_add(wait);
+        let mut pause = Duration::from_micros(20);
+        loop {
+            for _ in 0..16 {
+                std::thread::yield_now();
+                if self.timer.submit(e) {
+                    return true;
+                }
+            }
+            if self.state() == STOPPING {
+                return false;
+            }
+            let left = deadline.map_or(pause, |d| d.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_millis(1));
+        }
+    }
+
+    /// A job for `handler` that must not run before `delay` has passed (and,
+    /// with `not_before` set, before that wall-clock microsecond).
+    fn submit_delayed(
+        &self,
+        name: &str,
+        payload: &[u8],
+        delay: Duration,
+        not_before: u64,
+    ) -> Result<JobId, SubmitError> {
+        let Some(handler) = self.registry.lookup(name) else {
+            return Err(SubmitError::UnknownHandler { name: name.into() });
+        };
+        if self.state() != RUNNING {
+            return Err(SubmitError::ShuttingDown);
+        }
+        if payload.len() > self.payload_limit {
+            return Err(SubmitError::TooLarge {
+                size: payload.len(),
+                limit: self.payload_limit,
+            });
+        }
+        let id = self.ids.next();
+        let words = self.encode(id, handler, 1, payload.into());
+        // Ticks are whole microseconds, read by truncation: rounding the
+        // delay up and adding one tick means the job can never fire before
+        // `delay` has passed.
+        let due = self
+            .now_tick()
+            .saturating_add(micros_up(delay))
+            .saturating_add(1);
+        if self.file_delayed(
+            &timer::entry(due, not_before, &words),
+            Some(self.submit_wait),
+        ) {
+            return Ok(id);
+        }
+        self.free(&words);
+        if self.state() == RUNNING {
+            Err(SubmitError::DelayedFull {
+                limit: self.timer.limit(),
+            })
+        } else {
+            Err(SubmitError::ShuttingDown)
+        }
+    }
+}
+
+/// `d` in whole microseconds, rounded up.
+fn micros_up(d: Duration) -> u64 {
+    let us = d.as_micros() + u128::from(d.subsec_nanos() % 1_000 != 0);
+    u64::try_from(us).unwrap_or(u64::MAX)
 }
 
 fn wall_ms() -> u64 {
@@ -365,7 +458,7 @@ fn wall_ms() -> u64 {
 pub struct Pool {
     pub(crate) shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
-    timer: Option<JoinHandle<()>>,
+    timer: Option<JoinHandle<Vec<Words>>>,
 }
 
 /// What [`Pool::shutdown`] did.
@@ -374,8 +467,8 @@ pub struct Pool {
 pub struct ShutdownReport {
     /// Jobs run to a result while draining.
     pub ran: u64,
-    /// Jobs not started by the deadline, and retries not yet due: handed
-    /// back (with no store configured they end with the pool; the ids let a
+    /// Jobs not started by the deadline, and delayed jobs and retries not
+    /// yet due: handed back (with no store configured they end with the pool; the ids let a
     /// caller resubmit what matters).
     pub returned: Vec<JobId>,
     /// Jobs still running at the deadline; their results are dropped.
@@ -420,7 +513,7 @@ impl Pool {
             wake: Wake::new(cap),
             payloads: Payloads::new(),
             dead: DeadLetters::new(DLQ_LIMIT),
-            timer: Timer::new(b.lane_capacity),
+            timer: Timer::new(b.delayed_capacity),
             ids: IdGen::new(),
             history: Mutex::new(HashMap::new()),
             retries: b.retries,
@@ -443,6 +536,9 @@ impl Pool {
             .name("task-io-timer".into())
             .spawn(move || s.run_timer())
             .map_err(BuildError::Threads)?;
+        // Before any worker exists or any caller has the pool, so no submit
+        // or retry can come first (PLAN D-040).
+        shared.timer.set_waker(timer.thread().clone());
         pool.timer = Some(timer);
         for slot in 0..start {
             let s = shared.clone();
@@ -538,6 +634,79 @@ impl Pool {
         self.shared.submit(name, payload, None)
     }
 
+    /// Submits a job that runs once `delay` has passed, never before. A
+    /// zero delay is a plain [`submit`](Self::submit).
+    ///
+    /// The job waits in the timer, which holds up to
+    /// [`Builder::delayed_capacity`] delayed jobs and retries; when it is
+    /// full the submit waits for room up to 1 second.
+    ///
+    /// # Errors
+    ///
+    /// [`SubmitError::UnknownHandler`], [`SubmitError::TooLarge`],
+    /// [`SubmitError::DelayedFull`] (no room within the wait), or
+    /// [`SubmitError::ShuttingDown`].
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// use task_io::{Job, Pool};
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// pool.register("remind", |_: &Job| Ok(()))?;
+    /// let id = pool.submit_after("remind", Duration::from_millis(20), b"call back")?;
+    /// println!("{id} runs in 20 ms or later");
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn submit_after(
+        &self,
+        name: &str,
+        delay: Duration,
+        payload: &[u8],
+    ) -> Result<JobId, SubmitError> {
+        if delay.is_zero() {
+            return self.submit(name, payload);
+        }
+        self.shared.submit_delayed(name, payload, delay, 0)
+    }
+
+    /// Submits a job that runs at wall-clock time `at` or later, never
+    /// before, even if the system clock is set back meanwhile; a time not
+    /// in the future is a plain [`submit`](Self::submit). A clock set
+    /// forward does not bring the job earlier: it runs once the time left
+    /// when it was submitted has passed.
+    ///
+    /// # Errors
+    ///
+    /// As [`submit_after`](Self::submit_after).
+    ///
+    /// ```
+    /// # use std::time::{Duration, SystemTime};
+    /// use task_io::{Job, Pool};
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// pool.register("report", |_: &Job| Ok(()))?;
+    /// let at = SystemTime::now() + Duration::from_millis(20);
+    /// pool.submit_at("report", at, b"daily")?;
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn submit_at(
+        &self,
+        name: &str,
+        at: SystemTime,
+        payload: &[u8],
+    ) -> Result<JobId, SubmitError> {
+        let delay = at
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO);
+        let not_before = at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| micros_up(d).max(1));
+        if delay.is_zero() || not_before == 0 {
+            return self.submit(name, payload);
+        }
+        self.shared.submit_delayed(name, payload, delay, not_before)
+    }
+
     /// The dead-letter queue.
     ///
     /// ```
@@ -615,7 +784,7 @@ impl Pool {
             }
         }
         s.wake.unpark_all();
-        s.timer.unpark();
+        s.timer.wake();
         // A handler that read RUNNING before the stop may still be pushing
         // a follow-up job; its push gives up quickly now the pool stops.
         for rec in s.workers.iter() {
@@ -632,10 +801,13 @@ impl Pool {
                 let _ = h.join();
             }
         }
+        let mut back: Vec<Words> = Vec::new();
         if let Some(t) = self.timer.take() {
-            let _ = t.join();
+            if let Ok(left) = t.join() {
+                back.extend(left);
+            }
         }
-        let mut back: Vec<Words> = std::mem::take(&mut *lock(&s.handed_back));
+        back.append(&mut lock(&s.handed_back));
         while let Some(w) = s.ring.pop() {
             back.push(w);
         }
@@ -662,7 +834,7 @@ impl Drop for Pool {
     fn drop(&mut self) {
         self.shared.state.store(STOPPING, Ordering::SeqCst);
         self.shared.wake.unpark_all();
-        self.shared.timer.unpark();
+        self.shared.timer.wake();
     }
 }
 

@@ -44,6 +44,11 @@ struct Entry {
     payload: u64,
 }
 
+/// The most entries a new wheel reserves room for: beyond this the slab
+/// grows as timers arrive, up to the capacity (PLAN D-040), so a pool with a
+/// large limit does not commit its memory up front.
+const RESERVE: usize = 65_536;
+
 pub(crate) struct Wheel {
     /// Ticks processed so far: every deadline up to here has fired.
     elapsed: u64,
@@ -73,7 +78,7 @@ impl Wheel {
             elapsed: 0,
             slots: (0..LEVELS * SLOTS).map(|_| Vec::new()).collect(),
             occupied: [0; LEVELS],
-            entries: Vec::with_capacity(capacity.min(u32::MAX as usize)),
+            entries: Vec::with_capacity(capacity.min(RESERVE)),
             free: Vec::new(),
             overflow: BinaryHeap::new(),
             capacity: capacity.min(u32::MAX as usize),
@@ -120,6 +125,15 @@ impl Wheel {
         self.occupied[level] |= 1 << slot;
     }
 
+    /// True if an [`insert`](Self::insert) now would succeed (sweeping
+    /// cancelled entries first if they are what fills it).
+    pub(crate) fn has_room(&mut self) -> bool {
+        if self.live + self.pending >= self.capacity && self.pending > 0 {
+            self.sweep();
+        }
+        self.live + self.pending < self.capacity
+    }
+
     /// Adds a timer firing at tick `deadline` (a past deadline fires on the
     /// next `advance`; nothing ever fires early).
     pub(crate) fn insert(&mut self, deadline: u64, payload: u64) -> Result<TimerId, WheelError> {
@@ -163,10 +177,7 @@ impl Wheel {
     /// already fired or was cancelled.
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "used by `Pool::cancel` and delayed submits, in a later change"
-        )
+        expect(dead_code, reason = "used by `Pool::cancel`, in a later change")
     )]
     pub(crate) fn cancel(&mut self, id: TimerId) -> bool {
         match self.entries.get_mut(id.index as usize) {

@@ -108,7 +108,7 @@ impl Pool {
 | `register_isolated` | The same, but jobs run in child worker processes (PLAN 5.5). The application must call [`task_io::worker_main()`](#worker_main) at the start of `main`. *(pending I-25)* |
 | `submit` | Accepts the job, or waits for room until the job's deadline (default 1 s), then returns `SubmitError::Full`. Never waits forever, never grows memory past the lane's limit. Returns the new `JobId`. |
 | `try_submit` | As `submit`, but never waits: `SubmitError::Full` at once. |
-| `submit_after` / `submit_at` | Delayed jobs. Never run early. `submit_at` takes wall-clock time; a time in the past runs now. |
+| `submit_after` / `submit_at` | Delayed jobs. Never run early. `submit_at` takes wall-clock time; a time in the past runs now. A `submit_at` job also never runs before its time when the system clock is set back meanwhile; a clock set forward does not bring it earlier. When the pool already holds `delayed_capacity` delayed jobs and retries, the submit waits for room until the job's deadline, then returns `SubmitError::DelayedFull`. |
 | `job` | The Tier 2 builder for one job (lane, key, deadline, tenant, attempts). |
 | `cron` | Runs `name` on a schedule. Five fields (minute, hour, day of month, month, day of week) or six with seconds first. Evaluated in UTC. A day-of-month and day-of-week both set means either matches (Vixie rule). An expression that can never fire is refused. Each tick is submitted with an idempotency key made of the handler name, the expression, a hash of the payload, and the tick's time, so several pools sharing one store, each with the same schedule registered, run each tick once. A tick missed while no pool ran is not replayed; the next one runs. |
 | `cancel` | Cancels a job that has not started. A job that already started is not interrupted; the result says which (`Cancelled::NotStarted`, `Cancelled::AlreadyRunning`, `Cancelled::AlreadyDone`). |
@@ -222,6 +222,7 @@ impl Builder {
     pub fn scale_down_when_idle(self, idle_share: f64, for_at_least: Duration) -> Self;
     pub fn lane(self, name: &str, weight: u32) -> Self;
     pub fn lane_capacity(self, jobs: usize) -> Self;
+    pub fn delayed_capacity(self, jobs: usize) -> Self;              // delayed jobs and retries waiting at once
     pub fn tenant_quota(self, tenant: &str, max_queued: usize) -> Self;
     pub fn payload_limit(self, bytes: usize) -> Self;
     pub fn retries(self, policy: RetryPolicy) -> Self;
@@ -322,13 +323,13 @@ Every error type is `#[non_exhaustive]`, implements `std::error::Error`, and nam
 | Type | Variants (draft) |
 |---|---|
 | `Error` | `Build(BuildError)`, `Register(RegisterError)`, `Submit(SubmitError)`, `Shutdown(ShutdownError)`, `Os(std::io::Error)` |
-| `SubmitError` | `Full { lane }` (wait and retry, or raise `lane_capacity`), `TooLarge { size, limit }`, `UnknownHandler { name }`, `Duplicate { existing }` (the job holding the key; the key itself is not echoed back, since it can be sensitive), `Quota { tenant }`, `ShuttingDown`, `Store(StoreError)` |
+| `SubmitError` | `Full { lane }` (wait and retry, or raise `lane_capacity`), `TooLarge { size, limit }`, `UnknownHandler { name }`, `Duplicate { existing }` (the job holding the key; the key itself is not echoed back, since it can be sensitive), `Quota { tenant }`, `DelayedFull { limit }` (the pool holds its limit of delayed jobs and retries; wait, or raise `delayed_capacity`, D-040), `ShuttingDown`, `Store(StoreError)` |
 | `RegisterError` | `AlreadyRegistered { name }`, `InvalidName { name }`, `IsolationUnavailable`, `TooMany { limit }` (1,024 handlers per pool, D-039) |
 | `CronError` | `Parse { at, reason }`, `NeverFires`, `UnknownSchedule` |
 | `CancelError` | `UnknownJob`, `Store(StoreError)` |
 | `LeaseError` | `Expired` (the job was handed to another worker; stop and return) |
 | `ReplayError` | `NotInDlq`, `Store(StoreError)`, `Submit(SubmitError)` (the lane is full or the pool is shutting down; the job stays in the DLQ) |
-| `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }`, `LaneCapacity`, `PayloadLimit`, `Retries { reason }`, `Durable(std::io::Error)`, `Threads(std::io::Error)` (the OS refused a pool thread) |
+| `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }`, `LaneCapacity` (0 or above 16,777,216), `DelayedCapacity` (below 1,024 or above 16,777,216, D-040), `PayloadLimit`, `Retries { reason }`, `Durable(std::io::Error)`, `Threads(std::io::Error)` (the OS refused a pool thread) |
 | `ShutdownError` | `FromHandler`, `Store(StoreError)` |
 | `StoreError` | `Unavailable { retry_after: Option<Duration> }` (transient: a network error, a failover, a rate limit; task-io retries the call with backoff and full jitter), `Timeout` (the call passed the store's `call_timeout`; also transient), `Io(std::io::Error)`, `Corrupt { at }`, `Full`, `Sealer(String)`, `Other(Box<dyn std::error::Error + Send + Sync>)` (backend-specific, treated as permanent). `StoreError::is_transient()` says which kind it is. |
 
@@ -467,6 +468,7 @@ Proposed; each is confirmed or changed by measurement in `0.2.0`.
 | lane capacity | 65,536 jobs | bounds memory; admission by expected wait bounds latency (I-29) |
 | submit wait | the job's deadline, default 1 s | bounded, never a silent hang |
 | payload limit | 64 KiB | one job cannot hold large memory |
+| delayed jobs and retries | 1,048,576 (1,024 to 16,777,216) | bounds memory under a timer flood; the wheel reserves 65,536 entries and grows to the limit, so a pool does not commit it up front (D-040) |
 | inline payload | 64 bytes | allocation-free dispatch for typical payloads (I-16, I-36) |
 | retries | 10 attempts, backoff 100 ms doubling to 1 h, full jitter | survives an outage of several hours without a storm |
 | retry budget | 10% of a handler's recent attempts | caps retry traffic against a failing downstream (I-22) |
