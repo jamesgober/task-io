@@ -43,6 +43,7 @@ exclude = [
     "/tests",
     "/compare",
     "/fuzz",
+    "/proptest-regressions",
 ]
 
 [package.metadata.docs.rs]
@@ -80,7 +81,7 @@ proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 loom = "=0.7.2"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(fuzzing)'] }
 
 
 # RELEASE PROFILE

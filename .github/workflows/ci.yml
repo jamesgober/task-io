@@ -110,6 +110,24 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings --cfg loom"
 
+  fuzz:
+    name: Cron fuzz smoke run (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # A smoke run: one minute of libFuzzer on the cron parser and its
+      # next fire time. Longer runs belong to the 0.9.0 hardening pass.
+      - name: Fuzz cron for 60 seconds
+        run: cargo fuzz run cron -- -max_total_time=60
+
   security:
     name: Security (audit + deny)
     runs-on: ubuntu-latest
