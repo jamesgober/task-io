@@ -23,6 +23,10 @@
 - `Fail` (`retry`, `retry_after`, `permanent`), with reasons kept to 1 KiB.
 - `RetryPolicy`: attempts, base and maximum backoff, retry budget, and full
   jitter.
+- `task_io::store`: the `Store` trait and its types (`Transition`, `Outcome`,
+  `JobRecord`, `Grant`, `Owner`, `Token`, `Leased`, `DeadJob`, `StoreLimits`),
+  shaped for in-process, durable, remote, and shared backends, and the
+  reference model the conformance suite will check every store against.
 
 ---
 
