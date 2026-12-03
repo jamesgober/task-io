@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use task_io::{Fail, Job, JobId, Pool, RetryPolicy, ShutdownError, SubmitError};
+use task_io::{CronError, Fail, Job, JobId, Pool, RetryPolicy, ShutdownError, SubmitError};
 
 /// Waits until `f` holds, for at most 10 s.
 fn eventually(what: &str, f: impl Fn() -> bool) {
@@ -810,4 +810,133 @@ fn a_builder_delay_or_time_never_runs_the_job_early() {
     }
     drop(ran);
     pool.shutdown(Duration::from_secs(10)).unwrap();
+}
+
+/// Wall-clock microseconds since 1970.
+fn wall_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}
+
+#[test]
+fn a_cron_tick_never_runs_before_its_second_and_each_tick_runs_once() {
+    let pool = Pool::builder().workers(2..=2).build().unwrap();
+    let runs: Arc<Mutex<Vec<u64>>> = Arc::default();
+    {
+        let runs = runs.clone();
+        pool.register("tick", move |job: &Job| {
+            assert_eq!(job.payload(), b"every second");
+            assert_eq!(job.attempt(), 1);
+            runs.lock().unwrap().push(wall_us());
+            Ok(())
+        })
+        .unwrap();
+    }
+    let start = wall_us() / 1_000_000;
+    let id = pool.cron("* * * * * *", "tick", b"every second").unwrap();
+    eventually("three ticks", || runs.lock().unwrap().len() >= 3);
+    pool.unschedule(id).unwrap();
+    let end = wall_us() / 1_000_000;
+    let runs = runs.lock().unwrap().clone();
+    // Ticks run in rising seconds, the first after the second the schedule
+    // was made in: the k-th can never run before second `start + k`.
+    for (k, t) in runs.iter().enumerate() {
+        let earliest = (start + 1 + k as u64) * 1_000_000;
+        assert!(*t >= earliest, "tick {k} ran at {t}, before {earliest}");
+    }
+    // At most one tick per second that began while it was scheduled.
+    assert!(
+        runs.len() as u64 <= end - start,
+        "{} ticks in {} seconds",
+        runs.len(),
+        end - start
+    );
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn no_tick_is_submitted_after_unschedule_returns() {
+    let pool = Pool::builder().workers(1..=1).build().unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    {
+        let runs = runs.clone();
+        pool.register("tick", move |_: &Job| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    }
+    let id = pool.cron("* * * * * *", "tick", b"").unwrap();
+    let other = pool.cron("@yearly", "tick", b"").unwrap();
+    eventually("a tick", || runs.load(Ordering::SeqCst) >= 1);
+    pool.unschedule(id).unwrap();
+    let after = runs.load(Ordering::SeqCst);
+    // Long enough for two more ticks; at most the one already submitted
+    // when `unschedule` returned still runs.
+    std::thread::sleep(Duration::from_millis(2_500));
+    let later = runs.load(Ordering::SeqCst);
+    assert!(later <= after + 1, "{after} ticks, then {later}");
+    assert!(matches!(
+        pool.unschedule(id),
+        Err(CronError::UnknownSchedule)
+    ));
+    pool.unschedule(other).unwrap();
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_schedule_is_checked_before_it_is_taken() {
+    let pool = Pool::builder()
+        .workers(1..=1)
+        .payload_limit(16)
+        .build()
+        .unwrap();
+    pool.register("h", |_: &Job| Ok(())).unwrap();
+    let cases: [(&str, &str, &[u8]); 5] = [
+        ("0 3 * *", "h", b""),
+        ("0 0 31 4 *", "h", b""),
+        ("@daily", "missing", b""),
+        ("@daily", "h", &[0; 17]),
+        ("0 3 * * \u{e9}", "h", b""),
+    ];
+    let errors: Vec<CronError> = cases
+        .iter()
+        .map(|(expr, name, payload)| pool.cron(expr, name, payload).unwrap_err())
+        .collect();
+    assert!(
+        matches!(errors[0], CronError::Parse { at: 7, .. }),
+        "{:?}",
+        errors[0]
+    );
+    assert!(
+        matches!(errors[1], CronError::NeverFires),
+        "{:?}",
+        errors[1]
+    );
+    assert!(
+        matches!(&errors[2], CronError::Submit(SubmitError::UnknownHandler { name }) if name == "missing"),
+        "{:?}",
+        errors[2]
+    );
+    assert!(
+        matches!(
+            errors[3],
+            CronError::Submit(SubmitError::TooLarge {
+                size: 17,
+                limit: 16
+            })
+        ),
+        "{:?}",
+        errors[3]
+    );
+    assert!(
+        matches!(errors[4], CronError::Parse { .. }),
+        "{:?}",
+        errors[4]
+    );
+    // A payload of exactly the limit is taken.
+    let id = pool.cron("@daily", "h", &[0; 16]).unwrap();
+    pool.unschedule(id).unwrap();
+    pool.shutdown(Duration::from_secs(5)).unwrap();
 }

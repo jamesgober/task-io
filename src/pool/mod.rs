@@ -2,9 +2,9 @@
 //! retried with backoff or dead-lettered, and shutdown drains.
 //!
 //! So far the `0.3.0` pipeline has one lane, a fixed worker count, delayed
-//! submits, per-job options ([`JobBuilder`]), retries, the dead-letter
-//! queue, and shutdown with a deadline.
-//! Lanes with weights, cron, keys, leases, events, health, and the
+//! submits, per-job options ([`JobBuilder`]), cron schedules, retries, the
+//! dead-letter queue, and shutdown with a deadline.
+//! Lanes with weights, keys, leases, events, health, and the
 //! controller that scales and repairs workers come in later changes
 //! (`dev/ROADMAP.md`).
 
@@ -15,6 +15,7 @@ mod job;
 mod job_builder;
 mod payload;
 mod registry;
+mod schedule;
 mod timer;
 mod worker;
 
@@ -22,6 +23,7 @@ pub use builder::Builder;
 pub use dlq::Dlq;
 pub use job::Job;
 pub use job_builder::JobBuilder;
+pub use schedule::ScheduleId;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -30,7 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::error::{BuildError, Error, RegisterError, ShutdownError, SubmitError};
+use crate::error::{BuildError, CronError, Error, RegisterError, ShutdownError, SubmitError};
 use crate::job::{Fail, IdGen, JobId};
 use crate::queue::{Ring, Wake};
 use crate::retry::RetryPolicy;
@@ -39,6 +41,7 @@ use cell::{Body, INLINE, WORDS, Words};
 use dlq::{Dead, DeadLetters};
 use payload::{Extra, Payloads};
 use registry::Registry;
+use schedule::{Schedules, Tick};
 use timer::{Held, Timer};
 use worker::{ON_POOL_THREAD, Record};
 
@@ -72,6 +75,9 @@ pub(crate) struct Shared {
     pub(crate) payloads: Payloads,
     pub(crate) dead: DeadLetters,
     timer: Timer,
+    /// Cron schedules: only `cron`, `unschedule`, and the timer thread
+    /// take this lock.
+    schedules: Mutex<Schedules>,
     ids: IdGen,
     /// Failed attempts of jobs that are waiting to retry, for the
     /// dead-letter record if they fail for good.
@@ -363,15 +369,27 @@ impl Shared {
         ON_POOL_THREAD.with(|c| c.set(true));
         let mut held = Held::new(self.timer.wheel_capacity());
         let mut due = Vec::new();
+        let mut ticks = Vec::new();
         while self.state() != STOPPING {
             let room = held.fill(&self.timer);
             let next = held.take_due(self.now_tick(), &mut due);
-            if !due.is_empty() {
+            let next = match (next, self.cron_due(&mut ticks)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if !due.is_empty() || !ticks.is_empty() {
                 for w in due.drain(..) {
                     if self.push(&w, Some(Duration::MAX)).is_err() {
                         // Stopping: shutdown reports it as returned.
                         self.hand_back(w);
                     }
+                }
+                for t in ticks.drain(..) {
+                    // A tick waits for room as a due delayed job does. It
+                    // fails only once the pool is shutting down, when no new
+                    // job is taken.
+                    let _ =
+                        self.submit_index(t.handler, &t.payload, Some(Duration::MAX), Extra::NONE);
                 }
                 // Time passed while pushing: look again before sleeping.
                 continue;
@@ -389,6 +407,27 @@ impl Shared {
             }
         }
         held.into_jobs()
+    }
+
+    /// Moves the due cron ticks into `out`, and returns the tick at which
+    /// to look again: the next schedule's time, or sooner, so the wall clock
+    /// is read at least every [`schedule::RECHECK_US`] while a schedule
+    /// waits (`None` with no schedule: the timer stays tickless).
+    fn cron_due(&self, out: &mut Vec<Tick>) -> Option<u64> {
+        let mut s = lock(&self.schedules);
+        if s.is_empty() {
+            return None;
+        }
+        let wall = timer::wall_us();
+        let next = s.take_due(wall, out)?;
+        drop(s);
+        // `next` is after `wall` unless it saturated at the end of the
+        // clock's range; then look again after the usual pause.
+        let wait = match next.saturating_sub(wall) {
+            0 => schedule::RECHECK_US,
+            w => w.min(schedule::RECHECK_US),
+        };
+        Some(self.now_tick().saturating_add(wait))
     }
 
     /// Hands a delayed job or retry to the timer, waiting up to `wait` for
@@ -626,6 +665,7 @@ impl Pool {
             payloads: Payloads::new(),
             dead: DeadLetters::new(DLQ_LIMIT),
             timer: Timer::new(b.delayed_capacity),
+            schedules: Mutex::new(Schedules::new(schedule::LIMIT)),
             ids: IdGen::new(),
             history: Mutex::new(HashMap::new()),
             retries: b.retries,
@@ -831,6 +871,106 @@ impl Pool {
     /// ```
     pub fn job<'a>(&'a self, name: &'a str, payload: &'a [u8]) -> JobBuilder<'a> {
         JobBuilder::new(self, name, payload)
+    }
+
+    /// Submits `payload` for the handler registered as `name` at every tick
+    /// of the cron expression `expr`, by the wall clock in UTC.
+    ///
+    /// `expr` is five fields (minute, hour, day of month, month, day of
+    /// week) or six with seconds first. Each field takes `*`, numbers,
+    /// lists (`1,15`), ranges (`1-5`), and steps (`*/10`, `5-50/5`, and `a/n`
+    /// from `a` to the top of the field); months and days take their names
+    /// (`jan`, `mon`) in any case, and Sunday is 0 or 7. Instead of the
+    /// fields: `@yearly` (or `@annually`), `@monthly`, `@weekly`, `@daily`
+    /// (or `@midnight`), `@hourly`. When both day fields are restricted, a
+    /// day matching either runs (the Vixie cron rule). At most 256 bytes of
+    /// ASCII.
+    ///
+    /// A tick never runs before its second begins by the wall clock, and a
+    /// clock set back never runs a tick twice. A tick missed while no pool
+    /// ran is not replayed. When the pool falls behind by several ticks of
+    /// one schedule (the clock was set forward, or its lane stayed full),
+    /// that schedule runs once and goes on from its next tick after the
+    /// present, so it never runs in a burst. The timer reads the wall clock
+    /// at least once a second while any schedule waits, so a tick runs at
+    /// most about a second late after such a clock change.
+    ///
+    /// Each tick is a new job, with the pool's retry policy. A pool holds at
+    /// most 65,536 schedules.
+    ///
+    /// # Errors
+    ///
+    /// [`CronError::Parse`] with the byte offset of the problem;
+    /// [`CronError::NeverFires`] for an expression that matches no date
+    /// (the 30th of February); [`CronError::Submit`] wrapping
+    /// [`SubmitError::UnknownHandler`], [`SubmitError::TooLarge`], or
+    /// [`SubmitError::ShuttingDown`]; [`CronError::TooMany`] at the limit.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// use task_io::{CronError, Job, Pool};
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// pool.register("sweep_sessions", |_: &Job| Ok(()))?;
+    /// // 03:00 UTC every day.
+    /// let nightly = pool.cron("0 3 * * *", "sweep_sessions", b"")?;
+    /// // Every 15 seconds, on weekdays.
+    /// pool.cron("*/15 * * * * mon-fri", "sweep_sessions", b"short")?;
+    /// assert!(matches!(
+    ///     pool.cron("0 0 30 feb *", "sweep_sessions", b""),
+    ///     Err(CronError::NeverFires)
+    /// ));
+    /// pool.unschedule(nightly)?;
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn cron(&self, expr: &str, name: &str, payload: &[u8]) -> Result<ScheduleId, CronError> {
+        let cron = crate::time::Cron::parse(expr)?;
+        let s = &self.shared;
+        let Some(handler) = s.registry.lookup(name) else {
+            return Err(CronError::Submit(SubmitError::UnknownHandler {
+                name: name.into(),
+            }));
+        };
+        if payload.len() > s.payload_limit {
+            return Err(CronError::Submit(SubmitError::TooLarge {
+                size: payload.len(),
+                limit: s.payload_limit,
+            }));
+        }
+        if s.state() != RUNNING {
+            return Err(CronError::Submit(SubmitError::ShuttingDown));
+        }
+        let id = lock(&s.schedules).add(cron, handler, payload.into(), timer::wall_us())?;
+        // The timer may be asleep toward a later time (or with none).
+        s.timer.wake();
+        Ok(id)
+    }
+
+    /// Removes a schedule: no tick of it is submitted after this returns.
+    /// A tick already submitted still runs.
+    ///
+    /// # Errors
+    ///
+    /// [`CronError::UnknownSchedule`] if no schedule of this pool has the
+    /// id (it was removed already, or another pool made it).
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// use task_io::{CronError, Job, Pool};
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// pool.register("digest", |_: &Job| Ok(()))?;
+    /// let id = pool.cron("@weekly", "digest", b"")?;
+    /// pool.unschedule(id)?;
+    /// assert!(matches!(pool.unschedule(id), Err(CronError::UnknownSchedule)));
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn unschedule(&self, id: ScheduleId) -> Result<(), CronError> {
+        if lock(&self.shared.schedules).remove(id) {
+            Ok(())
+        } else {
+            Err(CronError::UnknownSchedule)
+        }
     }
 
     /// The dead-letter queue.
