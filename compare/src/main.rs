@@ -28,6 +28,8 @@ mod report;
 mod retries;
 // Experiment I-21: the controller's control law, in simulation.
 mod sim_controller;
+// Experiment I-24: slow and stuck worker repair, in simulation.
+mod sim_repair;
 // Experiment I-33: sleep lateness by primitive.
 mod sleep_probe;
 mod stats;
@@ -126,6 +128,7 @@ fn main() {
             "D-01" => d01(&o, &mut report),
             "I-07" => i07(&o, &mut report),
             "I-21" => i21(&o, &mut report),
+            "I-24" => i24(&o, &mut report),
             "I-28" => i28(&o, &mut report),
             "I-33" => i33(&o, &mut report),
             "I-43" => i43(&o, &mut report),
@@ -968,6 +971,132 @@ fn i21(o: &Opts, r: &mut Report) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Experiment I-24 (dev/RESEARCH.md): slow and stuck worker detection and
+/// replacement on W-13's setting, in a deterministic simulation, and the
+/// false-alarm count over a long fault-free run. Not a gated suite.
+fn i24(o: &Opts, r: &mut Report) {
+    use sim_repair::{Detector, Fault, Method, Policy, Scenario};
+    let cusum = Detector {
+        method: Method::Cusum {
+            delta: 1.5f64.ln(),
+            h: 20.0,
+        },
+        min_samples: 5,
+        ..Detector::default()
+    };
+    let seeds: u64 = if o.quick { 3 } else { 10 };
+    let at = 2_000_000_000u64;
+    let policies = [
+        ("repair (MAD)", Policy::Repair(Detector::default())),
+        ("repair (CUSUM)", Policy::Repair(cusum)),
+        ("no repair (fixed)", Policy::None),
+        ("elastic (tokio-like)", Policy::Elastic),
+    ];
+    let mut cases: Vec<(String, Fault, f64)> = vec![(
+        "one job hangs for 15 s, 1 ms jobs".into(),
+        Fault::Hang {
+            at_ns: at,
+            for_ns: 15_000_000_000,
+        },
+        0.0,
+    )];
+    for factor in [1.5f64, 2.0, 3.0] {
+        for sigma in [0.0f64, 0.25, 0.5] {
+            cases.push((
+                format!("one worker {factor}x slower, job-time spread {sigma}"),
+                Fault::Slow { at_ns: at, factor },
+                sigma,
+            ));
+        }
+    }
+    for (what, fault, sigma) in cases {
+        let v = format!("simulated W-13, 4 workers at 85%, Poisson: {what}");
+        for (name, policy) in policies {
+            if !o.wants(name) {
+                continue;
+            }
+            let res: Vec<_> = (1..=seeds)
+                .map(|seed| sim_repair::run(&Scenario::w13(fault, sigma, true, seed), policy))
+                .collect();
+            let label: &'static str = Box::leak(format!("sim {name}").into_boxed_str());
+            let detect: Vec<f64> = res
+                .iter()
+                .filter_map(|x| x.detect_ns)
+                .map(|n| n as f64 / 1e6)
+                .collect();
+            let replaced: Vec<f64> = res
+                .iter()
+                .filter_map(|x| x.replaced_ns)
+                .map(|n| n as f64 / 1e6)
+                .collect();
+            let p99: Vec<f64> = res.iter().map(|x| x.p99_ns as f64 / 1e6).collect();
+            let fa: Vec<f64> = res.iter().map(|x| x.false_alarms as f64).collect();
+            for (metric, unit, xs) in [
+                ("time to detect", "ms", detect),
+                ("time until a replacement runs jobs", "ms", replaced),
+                ("p99 latency over the 10 s after the fault", "ms", p99),
+                ("false alarms", "", fa),
+            ] {
+                if xs.is_empty() {
+                    r.push(Row::missing("I-24", v.clone(), label, 4, metric).info());
+                } else {
+                    r.push(
+                        Row::summary("I-24", v.clone(), label, 4, metric, unit, false, &xs).info(),
+                    );
+                }
+            }
+        }
+    }
+    // False alarms with no fault at all, over a long run.
+    let hours: u64 = if o.quick { 1 } else { 24 };
+    for (sigma, heavy) in [(0.25f64, 0.0f64), (0.5, 0.0), (1.0, 0.0), (0.5, 0.05)] {
+        let tail = if heavy > 0.0 {
+            format!(", {}% of jobs 10x longer", heavy * 100.0)
+        } else {
+            String::new()
+        };
+        let v = format!(
+            "simulated, no fault, {hours} h, 4 workers at 85%, Poisson, job-time spread {sigma}{tail}"
+        );
+        for (name, d) in [
+            ("sim repair (MAD)", Detector::default()),
+            ("sim repair (CUSUM)", cusum),
+        ] {
+            if !o.wants(&name[4..]) {
+                continue;
+            }
+            let mut sc = Scenario::w13(Fault::None, sigma, true, 1);
+            sc.heavy = heavy;
+            sc.run_ns = hours * 3_600_000_000_000;
+            let res = sim_repair::run(&sc, Policy::Repair(d));
+            r.push(
+                Row::single(
+                    "I-24",
+                    v.clone(),
+                    name,
+                    4,
+                    "false alarms (slow rule)",
+                    "",
+                    res.false_alarms as f64,
+                )
+                .info(),
+            );
+            r.push(
+                Row::single(
+                    "I-24",
+                    v.clone(),
+                    name,
+                    4,
+                    "long jobs taken for stuck",
+                    "",
+                    res.false_stuck as f64,
+                )
+                .info(),
+            );
         }
     }
 }

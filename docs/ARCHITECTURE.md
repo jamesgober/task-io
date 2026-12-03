@@ -78,7 +78,7 @@ Every step is bounded. A token mismatch at `complete`, `retry`, or `dead_letter`
 ### 5.2 Worker states and actions
 
 ```
-           +---------+   job time >> peers (MAD)     +------+
+           +---------+  job time >> peers (CUSUM)    +------+
  start --> | healthy | ----------------------------> | slow | --stays slow--> retire + replace
            +---------+ <---------- recovers --------- +------+
               |   \
@@ -91,6 +91,9 @@ Every step is bounded. A token mismatch at `complete`, `retry`, or `dead_letter`
  heartbeat stops / thread ended outside shutdown -> dead: re-queue its leased jobs, replace, critical event
  failures follow a handler, not a worker        -> open that handler's circuit breaker
 ```
+
+- **Slow** *(I-24, I-47: chosen in simulation, pending W-13 on R1)*: per handler, each sampling window adds to a per-worker CUSUM the log-likelihood ratio for "this worker's jobs take exp(delta) times its peers'" on log job times, clipped to the median +/- 3 MAD-based spreads (never tighter than delta), with the spread taken from the clipped values; an alarm above the threshold h retires the worker after its job and starts a replacement. Defaults delta = ln 1.5 and h = 20: in simulation a 1.5x to 3x slowdown was caught in 50 to 150 ms, with 0 false alarms in 24 hours at every job-time spread tried.
+- **Stuck:** a job past its lease or deadline when the handler declares one, otherwise past 10 times the recent p99.9 job time (at least 10 ms). The thread cannot be killed: it takes no new job, a replacement starts at once, and its late result is fenced if the lease moved.
 
 ### 5.3 Scaling
 
