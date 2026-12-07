@@ -1,21 +1,23 @@
 //! The pool: register handlers, submit jobs, workers run them, failures are
 //! retried with backoff or dead-lettered, and shutdown drains.
 //!
-//! So far the `0.3.0` pipeline has one lane, a fixed worker count, delayed
-//! submits, per-job options ([`JobBuilder`]), cron schedules, retries, the
-//! dead-letter queue, and shutdown with a deadline.
-//! Lanes with weights, keys, leases, events, health, and the
-//! controller that scales and repairs workers come in later changes
-//! (`dev/ROADMAP.md`).
+//! So far the `0.3.0` pipeline has lanes with weights, a fixed worker
+//! count, delayed submits, per-job options ([`JobBuilder`]), cron
+//! schedules, retries, the dead-letter queue, and shutdown with a deadline.
+//! Aging, tenant quotas, keys, leases, events, health, and the controller
+//! that scales and repairs workers come in later changes (`dev/ROADMAP.md`).
 
 mod builder;
 mod cell;
 mod dlq;
 mod job;
 mod job_builder;
+mod lane;
 mod payload;
 mod registry;
 mod schedule;
+#[cfg(test)]
+mod tests;
 mod timer;
 mod worker;
 
@@ -26,7 +28,7 @@ pub use job_builder::JobBuilder;
 pub use schedule::ScheduleId;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{JoinHandle, Thread};
@@ -34,11 +36,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::{BuildError, CronError, Error, RegisterError, ShutdownError, SubmitError};
 use crate::job::{Fail, IdGen, JobId};
-use crate::queue::{Ring, Wake};
+use crate::queue::Wake;
 use crate::retry::RetryPolicy;
 use crate::store::{Attempt, DeadJob};
-use cell::{Body, INLINE, WORDS, Words};
+use cell::{Body, INLINE, Words};
 use dlq::{Dead, DeadLetters};
+use lane::Lanes;
 use payload::{Extra, Payloads};
 use registry::Registry;
 use schedule::{Schedules, Tick};
@@ -56,6 +59,11 @@ pub(crate) const STOPPING: u8 = 2;
 const DLQ_LIMIT: usize = 1 << 20;
 /// How long `submit` waits for room by default.
 const SUBMIT_WAIT: Duration = Duration::from_secs(1);
+/// How often the timer first tries again to move a due job into a lane
+/// that was full, in microseconds; it doubles up to [`BLOCKED_MAX_US`].
+const BLOCKED_MIN_US: u64 = 50;
+/// The longest the timer waits before trying a full lane again.
+const BLOCKED_MAX_US: u64 = 1_000;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Every change under the pool's locks is made in one step after its
@@ -70,7 +78,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What every thread of one pool shares.
 pub(crate) struct Shared {
     pub(crate) registry: Registry,
-    pub(crate) ring: Ring<WORDS>,
+    pub(crate) lanes: Lanes,
     pub(crate) wake: Wake,
     pub(crate) payloads: Payloads,
     pub(crate) dead: DeadLetters,
@@ -107,12 +115,12 @@ impl Shared {
         u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
-    /// A worker leaves when the pool stops, or when it is closing and the
-    /// ring is empty.
+    /// A worker leaves when the pool stops, or when it is closing and
+    /// every lane is empty.
     pub(crate) fn workers_should_exit(&self) -> bool {
         match self.state() {
             RUNNING => false,
-            CLOSING => self.ring.is_empty(),
+            CLOSING => self.lanes.is_empty(),
             _ => true,
         }
     }
@@ -137,11 +145,13 @@ impl Shared {
         let Some(handler) = self.registry.lookup(name) else {
             return Err(SubmitError::UnknownHandler { name: name.into() });
         };
-        self.submit_index(handler, payload, wait, Extra::NONE)
+        self.submit_index(handler, 0, payload, wait, Extra::NONE)
     }
 
     /// A submit with options; with none it is the plain path: no clock
-    /// read, and a small payload rides inline.
+    /// read, and a small payload rides inline. A lane is not an option in
+    /// this sense: it rides in the header, so a job for one keeps the plain
+    /// path too.
     pub(crate) fn submit_with(
         &self,
         name: &str,
@@ -159,7 +169,7 @@ impl Shared {
         } else {
             0
         };
-        self.submit_index(handler, payload, wait, opts.extra(due))
+        self.submit_index(handler, opts.lane, payload, wait, opts.extra(due))
     }
 
     /// `Job::submit`: marks the worker's record while it runs, so shutdown
@@ -182,6 +192,7 @@ impl Shared {
     pub(crate) fn submit_index(
         &self,
         handler: u32,
+        lane: u8,
         payload: &[u8],
         wait: Option<Duration>,
         extra: Extra,
@@ -197,7 +208,7 @@ impl Shared {
         }
         let id = self.ids.next();
         // The plain job first: no options, a payload that fits the cell.
-        let words = if extra.is_none() && payload.len() <= INLINE {
+        let mut words = if extra.is_none() && payload.len() <= INLINE {
             cell::inline(id, handler, 1, payload)
         } else {
             match cell::pack(id, handler, 1, payload, extra) {
@@ -205,13 +216,16 @@ impl Shared {
                 None => cell::outline(id, handler, 1, self.payloads.put(payload.into(), extra)),
             }
         };
+        if lane != 0 {
+            cell::set_lane(&mut words, lane);
+        }
         match self.push(&words, wait) {
             Ok(()) => Ok(id),
             Err(()) => {
                 self.free(&words);
                 if self.state() == RUNNING {
                     Err(SubmitError::Full {
-                        lane: "default".into(),
+                        lane: self.lanes.name(lane).into(),
                     })
                 } else {
                     Err(SubmitError::ShuttingDown)
@@ -220,10 +234,11 @@ impl Shared {
         }
     }
 
-    /// Pushes a job and wakes a worker; with `wait`, waits for room until
-    /// it passes or the pool stops running.
+    /// Pushes a job into its lane and wakes a worker; with `wait`, waits
+    /// for room until it passes or the pool stops running.
     fn push(&self, w: &Words, wait: Option<Duration>) -> Result<(), ()> {
-        if self.ring.push(w) {
+        let lane = cell::lane(w);
+        if self.lanes.push(lane, w) {
             self.wake.notify();
             return Ok(());
         }
@@ -236,7 +251,7 @@ impl Shared {
         loop {
             for _ in 0..16 {
                 std::thread::yield_now();
-                if self.ring.push(w) {
+                if self.lanes.push(lane, w) {
                     self.wake.notify();
                     return Ok(());
                 }
@@ -285,13 +300,14 @@ impl Shared {
                 .now_tick()
                 .saturating_add(u64::try_from(delay.as_micros()).unwrap_or(u64::MAX));
             let payload = job.take_payload();
-            let words = self.encode(
+            let mut words = self.encode(
                 job.id(),
                 job.handler(),
                 job.attempt() + 1,
                 payload,
                 job.extra(),
             );
+            cell::set_lane(&mut words, job.lane_index());
             // The attempt is recorded before the retry is filed: with a short
             // backoff the retry can run, and fail again, at once.
             lock(&self.history)
@@ -331,6 +347,7 @@ impl Shared {
         self.dead.push(Dead {
             info,
             handler: job.handler(),
+            lane: job.lane_index(),
             payload,
         });
     }
@@ -370,29 +387,54 @@ impl Shared {
         let mut held = Held::new(self.timer.wheel_capacity());
         let mut due = Vec::new();
         let mut ticks = Vec::new();
+        // Due jobs whose lane was full, oldest first in each lane: they wait
+        // here rather than in front of the other lanes (PLAN D-044). A
+        // delayed job or retry keeps its room in the timer's limit while it
+        // waits (`Held::hold`); waiting ticks are bounded by the schedule
+        // limit, since no new tick is taken while one waits.
+        let mut blocked = Blocked::new(self.lanes.len());
+        let mut pause = BLOCKED_MIN_US;
         while self.state() != STOPPING {
             let room = held.fill(&self.timer);
+            let freed = self.retry_blocked(&mut blocked, &mut held);
             let next = held.take_due(self.now_tick(), &mut due);
-            let next = match (next, self.cron_due(&mut ticks)) {
+            // While a tick waits for its lane, its schedule is not read
+            // again, so a lane that stays full gets each schedule's tick
+            // once when room appears, as a timer that waited would.
+            let cron = if blocked.ticks == 0 {
+                self.cron_due(&mut ticks)
+            } else {
+                None
+            };
+            let mut next = match (next, cron) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
             if !due.is_empty() || !ticks.is_empty() {
                 for w in due.drain(..) {
-                    if self.push(&w, Some(Duration::MAX)).is_err() {
-                        // Stopping: shutdown reports it as returned.
-                        self.hand_back(w);
+                    if self.offer(&mut blocked, w, false) {
+                        held.hold();
                     }
                 }
                 for t in ticks.drain(..) {
-                    // A tick waits for room as a due delayed job does. It
-                    // fails only once the pool is shutting down, when no new
-                    // job is taken.
-                    let _ =
-                        self.submit_index(t.handler, &t.payload, Some(Duration::MAX), Extra::NONE);
+                    if let Some(w) = self.tick_job(&t) {
+                        self.offer(&mut blocked, w, true);
+                    }
                 }
                 // Time passed while pushing: look again before sleeping.
                 continue;
+            }
+            if blocked.len > 0 {
+                // A lane is full: try it again soon, backing off while
+                // nothing moves. Overload only; with no lane full, the timer
+                // stays tickless.
+                pause = if freed {
+                    BLOCKED_MIN_US
+                } else {
+                    (pause * 2).min(BLOCKED_MAX_US)
+                };
+                let again = self.now_tick().saturating_add(pause);
+                next = Some(next.map_or(again, |n| n.min(again)));
             }
             // With the wheel full, entries left in the intake must wait for
             // room, so they do not keep the timer awake.
@@ -406,7 +448,72 @@ impl Shared {
                 None => std::thread::park(),
             }
         }
-        held.into_jobs()
+        let mut left = held.into_jobs();
+        left.extend(blocked.drain());
+        left
+    }
+
+    /// Gives a due job to its lane, or, if the lane is full (or older jobs
+    /// of that lane are already waiting), keeps it in `blocked`; true if
+    /// kept. Once the pool is closing a job that finds no room is handed
+    /// back for shutdown's report instead.
+    fn offer(&self, blocked: &mut Blocked, w: Words, tick: bool) -> bool {
+        let lane = blocked.lane_of(&w);
+        let q = &mut blocked.lanes[lane];
+        if q.is_empty() && self.lanes.push(lane as u8, &w) {
+            self.wake.notify();
+            return false;
+        }
+        if self.state() != RUNNING {
+            self.hand_back(w);
+            return false;
+        }
+        q.push_back((w, tick));
+        blocked.len += 1;
+        if tick {
+            blocked.ticks += 1;
+        }
+        true
+    }
+
+    /// Moves waiting jobs into their lanes, oldest first, while there is
+    /// room; true if any moved.
+    fn retry_blocked(&self, blocked: &mut Blocked, held: &mut Held) -> bool {
+        if blocked.len == 0 {
+            return false;
+        }
+        let mut moved = false;
+        let running = self.state() == RUNNING;
+        for (i, q) in blocked.lanes.iter_mut().enumerate() {
+            while let Some(&(w, tick)) = q.front() {
+                if self.lanes.push(i as u8, &w) {
+                    self.wake.notify();
+                } else if running {
+                    break;
+                } else {
+                    self.hand_back(w);
+                }
+                q.pop_front();
+                moved = true;
+                blocked.len -= 1;
+                if tick {
+                    blocked.ticks -= 1;
+                } else {
+                    held.release();
+                }
+            }
+        }
+        moved
+    }
+
+    /// A cron tick as a new job (attempt 1, the pool's retry policy, no
+    /// options, lane `"default"`); `None` once the pool is shutting down.
+    fn tick_job(&self, t: &Tick) -> Option<Words> {
+        if self.state() != RUNNING {
+            return None;
+        }
+        let id = self.ids.next();
+        Some(self.encode(id, t.handler, 1, t.payload.as_ref().into(), Extra::NONE))
     }
 
     /// Moves the due cron ticks into `out`, and returns the tick at which
@@ -493,7 +600,8 @@ impl Shared {
             .saturating_add(micros_up(delay))
             .saturating_add(1);
         let id = self.ids.next();
-        let words = self.encode(id, handler, 1, payload.into(), opts.extra(due));
+        let mut words = self.encode(id, handler, 1, payload.into(), opts.extra(due));
+        cell::set_lane(&mut words, opts.lane);
         if self.file_delayed(&timer::entry(due, not_before, &words), wait) {
             return Ok(id);
         }
@@ -553,6 +661,8 @@ pub(crate) struct Opts {
     pub(crate) deadline: Option<Duration>,
     /// Attempts allowed, the first run included; 0 for the pool's policy.
     pub(crate) max_attempts: u32,
+    /// The lane's index; 0 is `"default"`.
+    pub(crate) lane: u8,
 }
 
 impl Opts {
@@ -560,6 +670,7 @@ impl Opts {
     pub(crate) const NONE: Opts = Opts {
         deadline: None,
         max_attempts: 0,
+        lane: 0,
     };
 
     /// What the job carries, for a job due at tick `due`.
@@ -571,6 +682,35 @@ impl Opts {
                 .map_or(0, |d| due.saturating_add(micros_up(d)).max(1)),
             max_attempts: self.max_attempts,
         }
+    }
+}
+
+/// The timer's due jobs that are waiting for room in their lane.
+struct Blocked {
+    /// Per lane, oldest first; `true` marks a cron tick.
+    lanes: Vec<VecDeque<(Words, bool)>>,
+    len: usize,
+    ticks: usize,
+}
+
+impl Blocked {
+    fn new(lanes: usize) -> Self {
+        Blocked {
+            lanes: (0..lanes.max(1)).map(|_| VecDeque::new()).collect(),
+            len: 0,
+            ticks: 0,
+        }
+    }
+
+    /// The job's lane, as `Lanes::push` reads it: an index the pool does
+    /// not have (only forged words carry one) is `"default"`.
+    fn lane_of(&self, w: &Words) -> usize {
+        let lane = usize::from(cell::lane(w));
+        if lane < self.lanes.len() { lane } else { 0 }
+    }
+
+    fn drain(self) -> impl Iterator<Item = Words> {
+        self.lanes.into_iter().flatten().map(|(w, _)| w)
     }
 }
 
@@ -657,10 +797,15 @@ impl Pool {
         Builder::default()
     }
 
-    fn start(b: &Builder, cap: usize, start: usize) -> Result<Pool, BuildError> {
+    fn start(
+        b: &Builder,
+        lanes: Vec<(Box<str>, u32)>,
+        cap: usize,
+        start: usize,
+    ) -> Result<Pool, BuildError> {
         let shared = Arc::new(Shared {
             registry: Registry::new(),
-            ring: Ring::new(b.lane_capacity),
+            lanes: Lanes::new(lanes, b.lane_capacity),
             wake: Wake::new(cap),
             payloads: Payloads::new(),
             dead: DeadLetters::new(DLQ_LIMIT),
@@ -1074,7 +1219,7 @@ impl Pool {
             }
         }
         back.append(&mut lock(&s.handed_back));
-        while let Some(w) = s.ring.pop() {
+        while let Some(w) = s.lanes.pop_any() {
             back.push(w);
         }
         back.extend(s.timer.drain());

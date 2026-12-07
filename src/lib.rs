@@ -23,12 +23,12 @@
 //! in `dev/BENCHMARKS.md`, and the milestone schedule in `dev/ROADMAP.md`
 //! (all in the [repository](https://github.com/jamesgober/task-io)). So far:
 //! the error types, [`JobId`], [`Fail`], [`RetryPolicy`], the [`store`] seam
-//! with its conformance suite, and the first slices of the [`Pool`]: one
-//! lane, a fixed worker count, delayed jobs, per-job deadlines and attempt
-//! limits ([`JobBuilder`]), cron schedules ([`Pool::cron`]), retries with
-//! backoff, the dead-letter queue, and shutdown with a deadline. Lanes with
-//! weights, idempotency keys, leases, events, health, and the controller
-//! follow.
+//! with its conformance suite, and the first slices of the [`Pool`]: lanes
+//! with weights ([`Builder::lane`]), a fixed worker count, delayed jobs,
+//! per-job deadlines and attempt limits ([`JobBuilder`]), cron schedules
+//! ([`Pool::cron`]), retries with backoff, the dead-letter queue, and
+//! shutdown with a deadline. Tenant quotas, idempotency keys, leases,
+//! events, health, and the controller follow.
 
 #![doc(html_root_url = "https://docs.rs/task-io")]
 #![cfg_attr(docsrs, feature(doc_cfg))]

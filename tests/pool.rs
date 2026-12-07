@@ -940,3 +940,151 @@ fn a_schedule_is_checked_before_it_is_taken() {
     pool.unschedule(id).unwrap();
     pool.shutdown(Duration::from_secs(5)).unwrap();
 }
+
+/// A one-worker pool held in a job until the returned flag is set.
+fn held_worker(b: task_io::Builder) -> (Pool, Arc<AtomicBool>) {
+    let pool = b.workers(1..=1).build().unwrap();
+    let gate = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    {
+        let (gate, started) = (gate.clone(), started.clone());
+        pool.register("held", move |_: &Job| {
+            started.store(true, Ordering::SeqCst);
+            while !gate.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    pool.submit("held", b"").unwrap();
+    eventually("the worker is held", || started.load(Ordering::SeqCst));
+    (pool, gate)
+}
+
+#[test]
+fn lanes_share_a_busy_worker_by_weight_and_none_starves() {
+    let (pool, gate) = held_worker(Pool::builder().lane("a", 3).lane("b", 1).lane_capacity(64));
+    let order: Arc<Mutex<Vec<String>>> = Arc::default();
+    {
+        let order = order.clone();
+        pool.register("note", move |job: &Job| {
+            order.lock().unwrap().push(job.lane().to_string());
+            Ok(())
+        })
+        .unwrap();
+    }
+    for _ in 0..40 {
+        pool.job("note", b"").lane("a").try_submit().unwrap();
+        pool.job("note", b"").lane("b").try_submit().unwrap();
+    }
+    gate.store(true, Ordering::SeqCst);
+    eventually("every job runs", || order.lock().unwrap().len() == 80);
+    let order = order.lock().unwrap().clone();
+    // While both lanes had work: three from "a" for each from "b".
+    let first = &order[..40];
+    assert_eq!(first.iter().filter(|l| *l == "a").count(), 30, "{first:?}");
+    assert_eq!(first.iter().filter(|l| *l == "b").count(), 10, "{first:?}");
+    // And "b" never waited behind more than one round of "a".
+    let mut run = 0;
+    for l in first {
+        run = if l == "a" { run + 1 } else { 0 };
+        assert!(run <= 3, "{first:?}");
+    }
+    pool.shutdown(Duration::from_secs(10)).unwrap();
+}
+
+#[test]
+fn a_job_keeps_its_lane_through_retries_and_replay() {
+    let pool = Pool::builder()
+        .workers(2..=2)
+        .lane("bulk", 1)
+        .retries(fast_retries(3))
+        .build()
+        .unwrap();
+    let lanes: Arc<Mutex<Vec<String>>> = Arc::default();
+    let replayed = Arc::new(AtomicBool::new(false));
+    {
+        let (lanes, replayed) = (lanes.clone(), replayed.clone());
+        pool.register("flaky", move |job: &Job| {
+            lanes.lock().unwrap().push(job.lane().to_string());
+            if replayed.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(Fail::retry("not yet"))
+            }
+        })
+        .unwrap();
+    }
+    let id = pool.job("flaky", b"x").lane("bulk").submit().unwrap();
+    eventually("the job is dead-lettered", || pool.dlq().len() == 1);
+    replayed.store(true, Ordering::SeqCst);
+    let again = pool.dlq().replay(id).unwrap();
+    assert_ne!(again, id);
+    eventually("the replay runs", || lanes.lock().unwrap().len() == 4);
+    assert_eq!(*lanes.lock().unwrap(), ["bulk"; 4]);
+    pool.shutdown(Duration::from_secs(10)).unwrap();
+}
+
+#[test]
+fn a_lane_is_checked_on_submit_and_a_full_one_is_named() {
+    let (pool, gate) = held_worker(Pool::builder().lane("bulk", 1).lane_capacity(2));
+    pool.register("h", |_: &Job| Ok(())).unwrap();
+    match pool.job("h", b"").lane("nope").try_submit() {
+        Err(SubmitError::UnknownLane { lane }) => assert_eq!(lane, "nope"),
+        other => panic!("{other:?}"),
+    }
+    // Checked before the handler: the lane comes first.
+    assert!(matches!(
+        pool.job("missing", b"").lane("nope").submit(),
+        Err(SubmitError::UnknownLane { .. })
+    ));
+    // The last call wins.
+    pool.job("h", b"")
+        .lane("nope")
+        .lane("bulk")
+        .try_submit()
+        .unwrap();
+    pool.job("h", b"").lane("bulk").try_submit().unwrap();
+    match pool.job("h", b"").lane("bulk").try_submit() {
+        Err(SubmitError::Full { lane }) => assert_eq!(lane, "bulk"),
+        other => panic!("{other:?}"),
+    }
+    // A full lane leaves the others open.
+    pool.try_submit("h", b"").unwrap();
+    pool.job("h", b"").lane("default").try_submit().unwrap();
+    gate.store(true, Ordering::SeqCst);
+    let report = pool.shutdown(Duration::from_secs(10)).unwrap();
+    assert!(report.returned.is_empty());
+}
+
+#[test]
+fn a_tick_waiting_for_its_lane_is_not_taken_again() {
+    let (pool, gate) = held_worker(Pool::builder().lane_capacity(2));
+    let runs: Arc<Mutex<Vec<u64>>> = Arc::default();
+    {
+        let runs = runs.clone();
+        pool.register("tick", move |_: &Job| {
+            runs.lock().unwrap().push(wall_us() / 1_000_000);
+            Ok(())
+        })
+        .unwrap();
+    }
+    pool.register("h", |_: &Job| Ok(())).unwrap();
+    while pool.try_submit("h", b"").is_ok() {}
+    let id = pool.cron("* * * * * *", "tick", b"").unwrap();
+    // Three ticks come due while the lane is full; one waits for it.
+    std::thread::sleep(Duration::from_millis(3_500));
+    gate.store(true, Ordering::SeqCst);
+    eventually("the waiting tick runs", || !runs.lock().unwrap().is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    pool.unschedule(id).unwrap();
+    pool.shutdown(Duration::from_secs(10)).unwrap();
+    // The tick that waited, then the schedule's one tick for the seconds
+    // it missed: at most two in any second, never the three that came due.
+    let runs = runs.lock().unwrap().clone();
+    for s in &runs {
+        let n = runs.iter().filter(|r| *r == s).count();
+        assert!(n <= 2, "{n} ticks ran in second {s}: {runs:?}");
+    }
+}

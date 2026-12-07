@@ -212,7 +212,9 @@ pool.job("charge_card", &payload)
 
 A job with a key is refused (`SubmitError::Duplicate`) if the same key completed or is in flight within the dedupe window.
 
-`deadline`, `after`, `at`, `max_attempts`, `submit`, and `try_submit` ship now; `lane`, `tenant`, and `key` join with lanes with weights, tenant quotas, and the dedupe window. Their rules (D-041):
+`lane`, `deadline`, `after`, `at`, `max_attempts`, `submit`, and `try_submit` ship now; `tenant` and `key` join with tenant quotas and the dedupe window. Their rules (D-041, D-044):
+
+- `lane` names one of the pool's lanes (`Builder::lane`), `"default"` when not called. A name the pool does not have makes `submit` and `try_submit` return `SubmitError::UnknownLane` before anything else is checked. Retries and replays from the DLQ keep the job's lane. The lane rides in the job's header, so it costs no clock read and no room in the cell.
 
 - The deadline counts from when the job is due: the submit call, or the end of its delay. It also bounds how long `submit` waits for room (1 s without one); `try_submit` never waits. The handler reads it as `Job::deadline`; task-io does not drop a late job.
 - `after` and `at` replace each other; they behave as `submit_after` and `submit_at`.
@@ -259,7 +261,9 @@ impl RetryPolicy {
 
 The wait before attempt `n + 1` is a uniform random time between 0 and `min(max, base * 2^(n - 1))` (full jitter), so a burst of failures does not come back as a burst. `Fail::retry_after(reason, d)` waits `d` instead, within `max`. When retries pass the budget the job is not retried at once: it waits its full backoff, so a failing downstream sees at most the budget's share of extra traffic. `build` refuses `max_attempts` of 0, `base` of 0, `base` above `max`, and a budget outside 0 to 1.
 
-`build` checks every value and returns a `BuildError` naming the bad one (a floor above the cap, a weight of zero, a lane capacity of zero, an unwritable durable directory). Nothing is checked later on the job path.
+Lanes (D-044): every pool has `"default"`, weight 1 unless `lane("default", w)` sets it, and up to 63 more. Each worker serves the lanes by deficit round robin with its own counters, so picking a lane writes nothing shared: it takes up to a lane's weight in jobs from it, then moves on, and a lane found empty keeps no credit. While every lane has work, each gets its weight's share of every worker; an idle lane's share goes to the others; and a lane with work waits at most one round, the sum of the other lanes' weights in jobs, per worker. A lane full of due delayed jobs or retries never holds back another lane's: the timer keeps a job that finds its lane full and moves it in when there is room, oldest first, and the job keeps its place in the delayed limit meanwhile. A cron tick that waits so is the only one taken from its schedule until it goes in. Each lane's ring is allocated at `build`: 88 bytes a job, 5.5 MiB a lane at the default capacity.
+
+`build` checks every value and returns a `BuildError` naming the bad one (a floor above the cap, a lane weight of zero or above 1,000, a lane name that is bad or declared twice, more than 64 lanes, a lane capacity of zero, an unwritable durable directory). Nothing is checked later on the job path.
 
 ---
 
@@ -330,13 +334,13 @@ Every error type is `#[non_exhaustive]`, implements `std::error::Error`, and nam
 | Type | Variants (draft) |
 |---|---|
 | `Error` | `Build(BuildError)`, `Register(RegisterError)`, `Submit(SubmitError)`, `Shutdown(ShutdownError)`, `Os(std::io::Error)` |
-| `SubmitError` | `Full { lane }` (wait and retry, or raise `lane_capacity`), `TooLarge { size, limit }`, `UnknownHandler { name }`, `Duplicate { existing }` (the job holding the key; the key itself is not echoed back, since it can be sensitive), `Quota { tenant }`, `DelayedFull { limit }` (the pool holds its limit of delayed jobs and retries; wait, or raise `delayed_capacity`, D-040), `ShuttingDown`, `Store(StoreError)` |
+| `SubmitError` | `Full { lane }` (wait and retry, or raise `lane_capacity`), `TooLarge { size, limit }`, `UnknownHandler { name }`, `UnknownLane { lane }` (declare it with `Builder::lane`), `Duplicate { existing }` (the job holding the key; the key itself is not echoed back, since it can be sensitive), `Quota { tenant }`, `DelayedFull { limit }` (the pool holds its limit of delayed jobs and retries; wait, or raise `delayed_capacity`, D-040), `ShuttingDown`, `Store(StoreError)` |
 | `RegisterError` | `AlreadyRegistered { name }`, `InvalidName { name }`, `IsolationUnavailable`, `TooMany { limit }` (1,024 handlers per pool, D-039) |
 | `CronError` | `Parse { at, reason }`, `NeverFires`, `UnknownSchedule`, `TooMany { limit }`, `Submit(SubmitError)` |
 | `CancelError` | `UnknownJob`, `Store(StoreError)` |
 | `LeaseError` | `Expired` (the job was handed to another worker; stop and return) |
 | `ReplayError` | `NotInDlq`, `Store(StoreError)`, `Submit(SubmitError)` (the lane is full or the pool is shutting down; the job stays in the DLQ) |
-| `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }`, `LaneCapacity` (0 or above 16,777,216), `DelayedCapacity` (below 1,024 or above 16,777,216, D-040), `PayloadLimit`, `Retries { reason }`, `Durable(std::io::Error)`, `Threads(std::io::Error)` (the OS refused a pool thread) |
+| `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }` (0 or above 1,000), `LaneName { lane }` (empty, over 64 bytes, a character other than ASCII letters, digits, and `-_.:`, or declared twice), `TooManyLanes { limit }` (64, `"default"` included), `LaneCapacity` (0 or above 16,777,216), `DelayedCapacity` (below 1,024 or above 16,777,216, D-040), `PayloadLimit`, `Retries { reason }`, `Durable(std::io::Error)`, `Threads(std::io::Error)` (the OS refused a pool thread) |
 | `ShutdownError` | `FromHandler`, `Store(StoreError)` |
 | `StoreError` | `Unavailable { retry_after: Option<Duration> }` (transient: a network error, a failover, a rate limit; task-io retries the call with backoff and full jitter), `Timeout` (the call passed the store's `call_timeout`; also transient), `Io(std::io::Error)`, `Corrupt { at }`, `Full`, `Sealer(String)`, `Other(Box<dyn std::error::Error + Send + Sync>)` (backend-specific, treated as permanent). `StoreError::is_transient()` says which kind it is. |
 
@@ -471,7 +475,10 @@ Proposed; each is confirmed or changed by measurement in `0.2.0`.
 | workers at start | physical cores | one per core avoids SMT contention for CPU-bound handlers (I-30) |
 | floor / cap | 1 / 8 x physical cores (CPU-bound pools capped at logical cores) | blocked handlers need more threads than cores; CPU-bound ones never do (I-23, I-37) |
 | scale down | 50% idle for 30 s | threads are cheap to start, so retiring is safe; 30 s avoids churn on bursty loads |
-| lanes | one lane, `"default"`, weight 1 | the single-lane fast path has no scheduling cost (I-08) |
+| lanes | one lane, `"default"`, weight 1 | the single-lane path is one predicted branch before the ring's pop (I-08, D-044) |
+| lanes per pool | 64, `"default"` included | the lane index rides in 8 bits of the job header; each lane's ring is allocated at `build` |
+| lane weight | 1 to 1,000 | at most 1,000 jobs in a row from one lane per worker bounds how long the others wait |
+| lane name | 1 to 64 bytes of ASCII letters, digits, and `-_.:` | safe as a store key, a metric label, or a log field |
 | lane capacity | 65,536 jobs | bounds memory; admission by expected wait bounds latency (I-29) |
 | submit wait | the job's deadline, default 1 s | bounded, never a silent hang |
 | payload limit | 64 KiB | one job cannot hold large memory |

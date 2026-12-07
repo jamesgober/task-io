@@ -15,6 +15,8 @@ use crate::store::DeadJob;
 pub(crate) struct Dead {
     pub(crate) info: DeadJob,
     pub(crate) handler: u32,
+    /// The lane it ran in; a replay goes back to it.
+    pub(crate) lane: u8,
     pub(crate) payload: Box<[u8]>,
 }
 
@@ -225,7 +227,7 @@ impl Dlq<'_> {
         };
         let seq = *seq;
         let new_id = shared
-            .submit_index(dead.handler, &dead.payload, None, Extra::NONE)
+            .submit_index(dead.handler, dead.lane, &dead.payload, None, Extra::NONE)
             .map_err(ReplayError::Submit)?;
         q.jobs.remove(&id);
         q.order.remove(&seq);
@@ -281,6 +283,7 @@ mod tests {
                 final_reason: "r".into(),
             },
             handler: 0,
+            lane: 0,
             payload: Box::new([]),
         }
     }

@@ -53,7 +53,7 @@ Exit: W, D, R, and K benchmarks pass the gate on R1 and R2 (W-12, W-13, W-14 inc
 - [ ] `queue/`: lane rings, eventcount; loom models; property tests against a model.
 - [ ] Workers: placement by topology (`sys/` for Linux, Windows, macOS), batch dequeue, parking, health records (loom model of the read protocol).
 - [ ] Controller: signals (backlog, queue wait, rates, busy vs blocked from per-thread CPU time, slow-worker detection), scaling with hysteresis, cooldown, and rate cap, repair (slow, stuck, failing, dead), the zombie cap, events, idle parking, self-restart.
-- [ ] Lanes with weights, deficit round robin, aging, tenant quotas.
+- [ ] Lanes with weights, deficit round robin, aging, tenant quotas. (Weights and deficit round robin done, D-044; aging waits on I-19's measurement; tenant quotas come with the tenant field.)
 - [ ] `Pool`, `Builder`, `register`, `submit`, `try_submit`, `submit_after`, `submit_at`, `cron`, the job builder, `health`. (All but `health` done; `cron` and `unschedule` in D-043, whose ticks take their idempotency key with the dedupe window below.)
 - [x] Back-pressure with a deadline. (`submit` waits for room up to the job's deadline, 1 s by default, then `SubmitError::Full`; `try_submit` never waits; D-041. Admission by expected wait, I-29, is a separate experiment.)
 - [ ] Timer wheel for delayed jobs; cron parser (fuzz target first) and next-fire, with DST and leap-day tests. (Wheel, parser, next fire, leap-day tests, and the fuzz target done, D-040 and D-042; DST tests wait on a time-zone option, which the `0.3.0` API does not have: it evaluates in UTC.)

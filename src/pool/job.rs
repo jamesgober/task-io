@@ -43,6 +43,7 @@ pub struct Job {
     slot: usize,
     id: JobId,
     handler: u32,
+    lane: u8,
     attempt: u32,
     inline: [u8; INLINE],
     len: usize,
@@ -58,6 +59,7 @@ impl Job {
             slot,
             id: JobId::from_bytes([0; 16]),
             handler: 0,
+            lane: 0,
             attempt: 0,
             inline: [0; INLINE],
             len: 0,
@@ -73,6 +75,7 @@ impl Job {
         let h = cell::read(w);
         self.id = h.id;
         self.handler = h.handler;
+        self.lane = h.lane;
         self.attempt = h.attempt;
         match h.body {
             Body::Inline(len) => {
@@ -102,6 +105,11 @@ impl Job {
 
     pub(crate) fn handler(&self) -> u32 {
         self.handler
+    }
+
+    /// The lane's index; retries and replays go back to it.
+    pub(crate) fn lane_index(&self) -> u8 {
+        self.lane
     }
 
     /// The options it was submitted with, carried over to its retries.
@@ -198,23 +206,29 @@ impl Job {
         self.attempt
     }
 
-    /// The lane the job came from. The pool has one lane, `"default"`, until
-    /// lanes with weights land.
+    /// The lane the job came from: `"default"` unless it was submitted
+    /// with [`JobBuilder::lane`](crate::JobBuilder::lane). Retries and
+    /// replays from the dead-letter queue keep it.
     ///
     /// ```
     /// # use std::time::Duration;
     /// # use task_io::{Job, Pool};
-    /// let pool = Pool::builder().workers(1..=1).build()?;
-    /// pool.register("laned", |job: &Job| {
+    /// let pool = Pool::builder().workers(1..=1).lane("bulk", 1).build()?;
+    /// pool.register("plain", |job: &Job| {
     ///     assert_eq!(job.lane(), "default");
     ///     Ok(())
     /// })?;
-    /// pool.submit("laned", b"")?;
+    /// pool.register("laned", |job: &Job| {
+    ///     assert_eq!(job.lane(), "bulk");
+    ///     Ok(())
+    /// })?;
+    /// pool.submit("plain", b"")?;
+    /// pool.job("laned", b"").lane("bulk").submit()?;
     /// # pool.shutdown(Duration::from_secs(5))?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn lane(&self) -> &str {
-        "default"
+        self.shared.lanes.name(self.lane)
     }
 
     /// When the job should be done by, if it was submitted with
