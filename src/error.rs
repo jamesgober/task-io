@@ -265,6 +265,15 @@ pub enum CronError {
     NeverFires,
     /// No schedule has this id.
     UnknownSchedule,
+    /// The pool already holds `limit` schedules, the most it takes.
+    TooMany {
+        /// The most schedules one pool holds.
+        limit: usize,
+    },
+    /// The schedule's jobs could not be submitted: its handler is not
+    /// registered, its payload is over the limit, or the pool is shutting
+    /// down.
+    Submit(SubmitError),
 }
 
 impl fmt::Display for CronError {
@@ -275,11 +284,23 @@ impl fmt::Display for CronError {
             }
             CronError::NeverFires => write!(f, "cron expression can never fire; check its fields"),
             CronError::UnknownSchedule => write!(f, "no schedule has this id"),
+            CronError::TooMany { limit } => write!(
+                f,
+                "the pool already holds {limit} schedules, the most it takes; remove one with `unschedule` first"
+            ),
+            CronError::Submit(e) => write!(f, "the schedule was refused: {e}"),
         }
     }
 }
 
-impl std::error::Error for CronError {}
+impl std::error::Error for CronError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CronError::Submit(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// Why a job could not be cancelled.
 ///
@@ -690,6 +711,16 @@ mod tests {
             ),
             (Box::new(CronError::NeverFires), "never fire", false),
             (Box::new(CronError::UnknownSchedule), "schedule", false),
+            (
+                Box::new(CronError::TooMany { limit: 65_536 }),
+                "65536 schedules",
+                false,
+            ),
+            (
+                Box::new(CronError::Submit(SubmitError::ShuttingDown)),
+                "schedule was refused",
+                true,
+            ),
             (Box::new(CancelError::UnknownJob), "no job", false),
             (
                 Box::new(CancelError::Store(StoreError::Timeout)),

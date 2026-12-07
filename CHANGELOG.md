@@ -66,6 +66,13 @@
   attempt limit, kept across retries; `Job::deadline` for the handler. A
   job's options ride in its ring cell when its payload is at most 48 bytes,
   and a plain submit costs what it did (PLAN D-041).
+- `Pool::cron` and `Pool::unschedule`, with `ScheduleId`: a handler runs at each
+  tick of a cron expression (five fields, or six with seconds first; lists,
+  ranges, steps, names, and the `@` aliases) by the wall clock in UTC. A tick
+  never runs early and never twice; a schedule that falls behind runs once,
+  not in a burst. The parser refuses input over 256 bytes, reports the byte
+  offset of a problem, refuses expressions that can never fire, and is
+  fuzzed in CI. `CronError` gains `TooMany` and `Submit`.
 
 ---
 
