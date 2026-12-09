@@ -3,7 +3,7 @@
 //! | word | holds |
 //! |---|---|
 //! | 0, 1 | the id's 16 bytes |
-//! | 2 | handler index (bits 0..16), lane (16..24), payload length, with bit 7 set when the job carries options, or `OUTLINE` (24..32), attempt (32..64) |
+//! | 2 | handler index (bits 0..16), lane index (16..24), payload length, with bit 7 set when the job carries options, or `OUTLINE` (24..32), attempt (32..64) |
 //! | 3..11 | the payload, up to 64 bytes inline; or, for a job with options, up to 48 bytes, then its deadline (word 9) and attempt limit (word 10); or, at word 3, the key of a payload and options kept in [`Payloads`](super::payload::Payloads) |
 //!
 //! 64 inline bytes is the default the API names (I-16, I-36 pending): a
@@ -61,6 +61,8 @@ pub(crate) enum Body {
 pub(crate) struct Head {
     pub(crate) id: JobId,
     pub(crate) handler: u32,
+    /// The lane's index (0 is `"default"`).
+    pub(crate) lane: u8,
     pub(crate) attempt: u32,
     pub(crate) body: Body,
     /// Options carried in the cell; for an outlined job they are in the
@@ -137,6 +139,19 @@ fn head(id: JobId, handler: u32, attempt: u32, len: u64) -> Words {
     w
 }
 
+/// Sets the job's lane. Every builder above leaves it at 0, `"default"`,
+/// so a job for that lane needs no call.
+#[inline]
+pub(crate) fn set_lane(w: &mut Words, lane: u8) {
+    w[2] = (w[2] & !(0xFF << 16)) | (u64::from(lane) << 16);
+}
+
+/// The job's lane, read without the rest of the header.
+#[inline]
+pub(crate) fn lane(w: &Words) -> u8 {
+    (w[2] >> 16) as u8
+}
+
 /// Reads a job's header.
 pub(crate) fn read(w: &Words) -> Head {
     let mut b = [0u8; 16];
@@ -158,6 +173,7 @@ pub(crate) fn read(w: &Words) -> Head {
     Head {
         id: JobId::from_bytes(b),
         handler: (w[2] & 0xFFFF) as u32,
+        lane: lane(w),
         attempt: (w[2] >> 32) as u32,
         body,
         extra,
@@ -194,14 +210,18 @@ mod tests {
             };
             for len in [0usize, 1, 7, 8, 9, 47, 48, 49, 63, 64, 65] {
                 let payload: Vec<u8> = (0..len as u8).map(|b| b.wrapping_mul(37)).collect();
-                let Some(w) = pack(id(), 1023, 7, &payload, extra) else {
+                let Some(mut w) = pack(id(), 1023, 7, &payload, extra) else {
                     assert!(len > room, "{len} bytes fit in {room}");
                     continue;
                 };
                 assert!(len <= room);
+                assert_eq!(read(&w).lane, 0);
+                let lane = len as u8 ^ 0xA5;
+                set_lane(&mut w, lane);
                 let h = read(&w);
                 assert_eq!(h.id, id());
                 assert_eq!(h.handler, 1023);
+                assert_eq!(h.lane, lane);
                 assert_eq!(h.attempt, 7);
                 assert_eq!(h.body, Body::Inline(len));
                 assert_eq!(h.extra, extra);
@@ -210,9 +230,11 @@ mod tests {
                 assert_eq!(&out[..n], &payload[..]);
             }
         }
-        let w = outline(id(), 3, u32::MAX, u64::MAX - 5);
+        let mut w = outline(id(), 3, u32::MAX, u64::MAX - 5);
+        set_lane(&mut w, 0xFF);
+        set_lane(&mut w, 63);
         let h = read(&w);
-        assert_eq!((h.handler, h.attempt), (3, u32::MAX));
+        assert_eq!((h.handler, h.lane, h.attempt), (3, 63, u32::MAX));
         assert_eq!(h.body, Body::Outline(u64::MAX - 5));
         assert_eq!(h.extra, Extra::NONE);
     }

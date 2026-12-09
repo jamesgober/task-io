@@ -73,6 +73,15 @@
   not in a burst. The parser refuses input over 256 bytes, reports the byte
   offset of a problem, refuses expressions that can never fire, and is
   fuzzed in CI. `CronError` gains `TooMany` and `Submit`.
+- Lanes with weights: `Builder::lane(name, weight)`, `JobBuilder::lane`, and
+  `Job::lane`. Workers share their time among the lanes by weight (deficit
+  round robin, each worker on its own counters), and a lane with work never
+  waits longer than one round. Every pool has `"default"`; up to 64 lanes,
+  weights 1 to 1,000. Retries and replays keep their lane. `SubmitError`
+  gains `UnknownLane`; `BuildError` gains `LaneName` and `TooManyLanes`.
+  A due delayed job or retry whose lane is full waits in the timer for
+  room, keeping its place in the delayed limit, so one full lane never
+  holds back the others' due jobs.
 
 ---
 

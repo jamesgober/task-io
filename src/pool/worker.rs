@@ -1,6 +1,7 @@
-//! A worker: take a job from the ring, run its handler, record the result,
-//! repeat; with nothing to do, spin a while if jobs have been arriving
-//! closely (D-030), then park through the wake protocol.
+//! A worker: take a job from the lanes (deficit round robin, D-044), run
+//! its handler, record the result, repeat; with nothing to do, spin a while
+//! if jobs have been arriving closely (D-030), then park through the wake
+//! protocol.
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::job::{Fail, JobId};
 use crate::pool::cell::{self, Words};
+use crate::pool::lane::Picker;
 use crate::pool::{Job, STOPPING, Shared};
 use crate::queue::Waiter;
 
@@ -111,13 +113,14 @@ pub(crate) fn run(shared: Arc<Shared>, slot: usize) {
         let mut job = Job::new(shared.clone(), slot);
         let mut rng = Rng(crate::job::random_u64());
         let mut avg_wait = Duration::ZERO;
-        let ring = &shared.ring;
-        let has_work = || !ring.is_empty();
+        let lanes = &shared.lanes;
+        let mut picker = Picker::new(slot, lanes);
+        let has_work = || !lanes.is_empty();
         'jobs: loop {
             if shared.state() == STOPPING {
                 break;
             }
-            if let Some(w) = ring.pop() {
+            if let Some(w) = picker.pick(lanes) {
                 me.took(has_work);
                 if !execute(&shared, rec, &mut job, &mut rng, &w) {
                     break;
@@ -130,7 +133,7 @@ pub(crate) fn run(shared: Arc<Shared>, slot: usize) {
             if !avg_wait.is_zero() && avg_wait < SPIN_CAP && me.try_spin() {
                 let spin_for = avg_wait * 2;
                 while idle_since.elapsed() < spin_for {
-                    if let Some(w) = ring.pop() {
+                    if let Some(w) = picker.pick(lanes) {
                         me.took(has_work);
                         avg_wait = average(avg_wait, idle_since.elapsed());
                         if !execute(&shared, rec, &mut job, &mut rng, &w) {
@@ -142,7 +145,7 @@ pub(crate) fn run(shared: Arc<Shared>, slot: usize) {
                 }
             }
             let stopping = || shared.workers_should_exit();
-            match me.idle(|| ring.pop(), has_work, stopping) {
+            match me.idle(|| picker.pick(lanes), has_work, stopping) {
                 Some(w) => {
                     avg_wait = average(avg_wait, idle_since.elapsed());
                     if !execute(&shared, rec, &mut job, &mut rng, &w) {

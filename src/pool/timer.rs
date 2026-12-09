@@ -124,6 +124,9 @@ pub(crate) struct Held {
     spill: Vec<Entry>,
     /// Jobs due by the monotonic clock with a wall-clock bound to check.
     walled: Vec<(Words, u64)>,
+    /// Due jobs taken out of the wheel that wait outside it for room in
+    /// their lane: they keep their room, so the limit stays exact.
+    reserved: usize,
 }
 
 impl Held {
@@ -134,7 +137,19 @@ impl Held {
             free: Vec::new(),
             spill: Vec::new(),
             walled: Vec::new(),
+            reserved: 0,
         }
+    }
+
+    /// A due job left the wheel but waits for its lane: it keeps its room.
+    pub(crate) fn hold(&mut self) {
+        self.reserved += 1;
+    }
+
+    /// A held job went into its lane (or back to shutdown): its room is
+    /// free.
+    pub(crate) fn release(&mut self) {
+        self.reserved = self.reserved.saturating_sub(1);
     }
 
     fn file(&mut self, e: Entry) -> Result<(), Entry> {
@@ -169,7 +184,7 @@ impl Held {
                 return false;
             }
         }
-        while self.wheel.has_room() {
+        while self.wheel.has_room(self.reserved) {
             let Some(e) = timer.intake.pop() else {
                 return true;
             };
@@ -326,5 +341,39 @@ mod tests {
         seen.extend(t.drain().iter().map(|w| w[0]));
         seen.sort_unstable();
         assert_eq!(seen, (0..total as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_held_job_keeps_its_room_until_it_is_released() {
+        let t = Timer::new(1024);
+        let cap = t.wheel_capacity();
+        let mut h = Held::new(cap);
+        // Fill the wheel, then take every job out as due and hold two of
+        // them, as the pool does when their lane is full.
+        for n in 0..cap as u64 {
+            assert!(t.submit(&entry(1, 0, &job(n))));
+        }
+        assert!(!h.fill(&t), "the wheel is full");
+        let mut out = Vec::new();
+        h.take_due(1, &mut out);
+        assert_eq!(out.len(), cap);
+        h.hold();
+        h.hold();
+        for n in 0..cap as u64 {
+            assert!(t.submit(&entry(5, 0, &job(n))));
+        }
+        // Two places stay taken: the last two entries wait in the intake.
+        assert!(!h.fill(&t));
+        assert_eq!(t.drain().len(), 2);
+        // Each release frees one place, and no more.
+        for n in 0..2 {
+            h.release();
+            assert!(t.submit(&entry(5, 0, &job(n))));
+            h.fill(&t);
+            assert!(t.drain().is_empty(), "a released place is taken");
+        }
+        assert!(t.submit(&entry(5, 0, &job(9))));
+        assert!(!h.fill(&t));
+        assert_eq!(t.drain().len(), 1, "the wheel is full again");
     }
 }

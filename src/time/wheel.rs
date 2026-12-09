@@ -125,13 +125,16 @@ impl Wheel {
         self.occupied[level] |= 1 << slot;
     }
 
-    /// True if an [`insert`](Self::insert) now would succeed (sweeping
-    /// cancelled entries first if they are what fills it).
-    pub(crate) fn has_room(&mut self) -> bool {
-        if self.live + self.pending >= self.capacity && self.pending > 0 {
+    /// True if an [`insert`](Self::insert) now would succeed with
+    /// `reserved` more entries counted against the capacity (they wait
+    /// outside the wheel), sweeping cancelled entries first if they are
+    /// what fills it.
+    pub(crate) fn has_room(&mut self, reserved: usize) -> bool {
+        let used = |w: &Self| w.live + w.pending + reserved;
+        if used(self) >= self.capacity && self.pending > 0 {
             self.sweep();
         }
-        self.live + self.pending < self.capacity
+        used(self) < self.capacity
     }
 
     /// Adds a timer firing at tick `deadline` (a past deadline fires on the

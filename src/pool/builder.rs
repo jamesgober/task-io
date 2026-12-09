@@ -3,11 +3,11 @@
 use std::ops::RangeInclusive;
 
 use crate::error::BuildError;
-use crate::pool::Pool;
+use crate::pool::{Pool, lane};
 use crate::retry::RetryPolicy;
 
 /// The largest lane capacity `build` accepts: a lane's ring is allocated up
-/// front (96 bytes a job), so this bounds it at 1.5 GiB.
+/// front (96 bytes a job), so this bounds one lane at 1.5 GiB.
 pub(crate) const MAX_LANE_CAPACITY: usize = 1 << 24;
 /// The largest payload limit `build` accepts.
 pub(crate) const MAX_PAYLOAD_LIMIT: usize = 1 << 30;
@@ -38,6 +38,8 @@ pub(crate) const MAX_DELAYED_CAPACITY: usize = 1 << 24;
 #[must_use = "a builder does nothing until `build` is called"]
 pub struct Builder {
     pub(crate) workers: Option<RangeInclusive<usize>>,
+    /// Lanes as declared, checked at `build`.
+    pub(crate) lanes: Vec<(String, u32)>,
     pub(crate) lane_capacity: usize,
     pub(crate) payload_limit: usize,
     pub(crate) delayed_capacity: usize,
@@ -48,6 +50,7 @@ impl Default for Builder {
     fn default() -> Self {
         Builder {
             workers: None,
+            lanes: Vec::new(),
             lane_capacity: 65_536,
             payload_limit: 64 * 1024,
             delayed_capacity: 1 << 20,
@@ -84,8 +87,46 @@ impl Builder {
         self
     }
 
-    /// The most jobs that wait in the lane (default 65,536). A submit that
-    /// finds it full waits for room until its deadline, then returns
+    /// Declares a lane: a bounded queue that workers serve in proportion to
+    /// its `weight` (1 to 1,000) by deficit round robin. With lanes
+    /// `"critical"` at 8 and `"bulk"` at 1, a busy pool runs about eight
+    /// critical jobs for each bulk one, and bulk jobs still run: each worker
+    /// takes at most `weight` jobs in a row from one lane, so a lane with
+    /// work waits at most one round (the other lanes' weights, in jobs, per
+    /// worker). An idle lane's share goes to the others. A lane keeps no
+    /// credit while it is empty, so it cannot save up a burst.
+    ///
+    /// Every pool has `"default"`, where a job that names no lane goes,
+    /// with weight 1 unless it is declared here. A name is 1 to 64 bytes of
+    /// ASCII letters, digits, and `-_.:`. A pool has at most 64 lanes, and
+    /// each lane's ring of [`lane_capacity`](Self::lane_capacity) jobs is
+    /// allocated at `build` (88 bytes a job, 5.5 MiB a lane at the default).
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use task_io::{BuildError, Pool};
+    /// let pool = Pool::builder()
+    ///     .lane("critical", 8)
+    ///     .lane("bulk", 1)
+    ///     .build()?;
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// assert!(matches!(
+    ///     Pool::builder().lane("bulk", 0).build(),
+    ///     Err(BuildError::LaneWeight { .. })
+    /// ));
+    /// assert!(matches!(
+    ///     Pool::builder().lane("no spaces", 1).build(),
+    ///     Err(BuildError::LaneName { .. })
+    /// ));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn lane(mut self, name: &str, weight: u32) -> Self {
+        self.lanes.push((name.to_string(), weight));
+        self
+    }
+
+    /// The most jobs that wait in each lane (default 65,536). A submit that
+    /// finds its lane full waits for room until its deadline, then returns
     /// [`SubmitError::Full`](crate::SubmitError::Full). At most 16,777,216.
     ///
     /// ```
@@ -174,6 +215,7 @@ impl Builder {
         if cap == 0 || floor > cap {
             return Err(BuildError::Workers { floor, cap });
         }
+        let lanes = lane::check(&self.lanes)?;
         if self.lane_capacity == 0 || self.lane_capacity > MAX_LANE_CAPACITY {
             return Err(BuildError::LaneCapacity);
         }
@@ -185,6 +227,6 @@ impl Builder {
         }
         self.retries.check()?;
         let start = cores.clamp(floor.max(1), cap);
-        Pool::start(&self, cap, start)
+        Pool::start(&self, lanes, cap, start)
     }
 }

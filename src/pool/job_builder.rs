@@ -15,8 +15,8 @@ enum When {
     At(SystemTime),
 }
 
-/// One job with options, from [`Pool::job`]: a deadline, a delay or a
-/// wall-clock time, and an attempt limit. Nothing is submitted until
+/// One job with options, from [`Pool::job`]: a lane, a deadline, a delay
+/// or a wall-clock time, and an attempt limit. Nothing is submitted until
 /// [`submit`](Self::submit) or [`try_submit`](Self::try_submit).
 ///
 /// A job with options and a payload of up to 48 bytes carries them in its
@@ -25,8 +25,9 @@ enum When {
 /// bytes always does: one allocation and one short lock on submit, and
 /// again when a worker takes it.
 ///
-/// Lanes, tenants, and idempotency keys join the builder with lanes with
-/// weights, tenant quotas, and the dedupe window (`docs/API.md`).
+/// A lane rides in the job's header, so it costs no clock read and no room
+/// in the cell. Tenants and idempotency keys join the builder with tenant
+/// quotas and the dedupe window (`docs/API.md`).
 ///
 /// ```
 /// # use std::time::Duration;
@@ -49,6 +50,8 @@ pub struct JobBuilder<'a> {
     payload: &'a [u8],
     when: When,
     opts: Opts,
+    /// A lane name the pool does not have, reported by `submit`.
+    unknown_lane: Option<String>,
 }
 
 impl<'a> JobBuilder<'a> {
@@ -59,7 +62,50 @@ impl<'a> JobBuilder<'a> {
             payload,
             when: When::Now,
             opts: Opts::NONE,
+            unknown_lane: None,
         }
+    }
+
+    /// The lane the job waits in (default `"default"`), one of those
+    /// declared with [`Builder::lane`](crate::Builder::lane). Workers share
+    /// their time among the lanes by weight. Retries and replays keep it.
+    ///
+    /// A name the pool does not have makes [`submit`](Self::submit) and
+    /// [`try_submit`](Self::try_submit) return
+    /// [`SubmitError::UnknownLane`] before anything else is checked.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// use task_io::{Job, Pool, SubmitError};
+    /// let pool = Pool::builder()
+    ///     .workers(1..=1)
+    ///     .lane("critical", 8)
+    ///     .lane("bulk", 1)
+    ///     .build()?;
+    /// pool.register("charge_card", |job: &Job| {
+    ///     assert_eq!(job.lane(), "critical");
+    ///     Ok(())
+    /// })?;
+    /// pool.job("charge_card", b"order-1042").lane("critical").submit()?;
+    /// assert!(matches!(
+    ///     pool.job("charge_card", b"").lane("urgent").submit(),
+    ///     Err(SubmitError::UnknownLane { .. })
+    /// ));
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn lane(mut self, lane: &str) -> Self {
+        match self.pool.shared.lanes.index(lane) {
+            Some(i) => {
+                self.opts.lane = i;
+                self.unknown_lane = None;
+            }
+            None => {
+                self.opts.lane = 0;
+                self.unknown_lane = Some(lane.to_string());
+            }
+        }
+        self
     }
 
     /// How long after it is due the job should be done by. It also bounds
@@ -152,7 +198,8 @@ impl<'a> JobBuilder<'a> {
     ///
     /// # Errors
     ///
-    /// As [`Pool::submit`] and [`Pool::submit_after`]:
+    /// [`SubmitError::UnknownLane`] for a lane the pool does not have; then
+    /// as [`Pool::submit`] and [`Pool::submit_after`]:
     /// [`SubmitError::UnknownHandler`], [`SubmitError::TooLarge`],
     /// [`SubmitError::Full`], [`SubmitError::DelayedFull`], or
     /// [`SubmitError::ShuttingDown`].
@@ -191,6 +238,9 @@ impl<'a> JobBuilder<'a> {
     }
 
     fn send(self, wait: Option<Duration>) -> Result<JobId, SubmitError> {
+        if let Some(lane) = self.unknown_lane {
+            return Err(SubmitError::UnknownLane { lane });
+        }
         let s = &self.pool.shared;
         match self.when {
             When::Now => s.submit_with(self.name, self.payload, wait, self.opts),
@@ -206,6 +256,7 @@ impl fmt::Debug for JobBuilder<'_> {
         f.debug_struct("JobBuilder")
             .field("name", &self.name)
             .field("payload_len", &self.payload.len())
+            .field("lane", &self.pool.shared.lanes.name(self.opts.lane))
             .field("when", &self.when)
             .field("deadline", &self.opts.deadline)
             .field("max_attempts", &self.opts.max_attempts)

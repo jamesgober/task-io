@@ -114,6 +114,12 @@ pub enum SubmitError {
         /// The name that was submitted.
         name: String,
     },
+    /// The pool has no lane by this name; lanes are declared with
+    /// [`Builder::lane`](crate::Builder::lane).
+    UnknownLane {
+        /// The name that was given.
+        lane: String,
+    },
     /// A job with the same idempotency key completed or is in flight within
     /// the dedupe window.
     Duplicate {
@@ -152,6 +158,10 @@ impl fmt::Display for SubmitError {
             SubmitError::UnknownHandler { name } => {
                 write!(f, "no handler is registered as {name:?}; register it first")
             }
+            SubmitError::UnknownLane { lane } => write!(
+                f,
+                "the pool has no lane {lane:?}; declare it with Builder::lane"
+            ),
             SubmitError::Duplicate { existing } => write!(
                 f,
                 "a job with this idempotency key is already accepted ({existing}); it was not submitted again"
@@ -426,10 +436,21 @@ pub enum BuildError {
         /// The cap given.
         cap: usize,
     },
-    /// A lane's weight is zero.
+    /// A lane's weight is zero or above 1,000.
     LaneWeight {
         /// The lane.
         lane: String,
+    },
+    /// A lane name that is empty, longer than 64 bytes, has a character
+    /// other than ASCII letters, digits, and `-_.:`, or was declared twice.
+    LaneName {
+        /// The name given.
+        lane: String,
+    },
+    /// More lanes than a pool takes, `"default"` included.
+    TooManyLanes {
+        /// The most lanes a pool takes.
+        limit: usize,
     },
     /// A lane capacity of zero, or above 16,777,216.
     LaneCapacity,
@@ -455,12 +476,18 @@ impl fmt::Display for BuildError {
                 f,
                 "workers floor {floor} and cap {cap}: the floor must be at most the cap, and the cap at least 1"
             ),
-            BuildError::LaneWeight { lane } => {
-                write!(
-                    f,
-                    "lane {lane:?} has weight 0; give it a weight of 1 or more"
-                )
-            }
+            BuildError::LaneWeight { lane } => write!(
+                f,
+                "lane {lane:?} has weight 0 or above 1,000; give it a weight from 1 to 1,000"
+            ),
+            BuildError::LaneName { lane } => write!(
+                f,
+                "lane name {lane:?} is empty, over 64 bytes, declared twice, or has a character other than ASCII letters, digits, and -_.:"
+            ),
+            BuildError::TooManyLanes { limit } => write!(
+                f,
+                "more than {limit} lanes, \"default\" included; a pool takes at most {limit}"
+            ),
             BuildError::LaneCapacity => write!(
                 f,
                 "lane capacity is 0 or above 16,777,216 jobs; pick one in that range"
@@ -664,6 +691,11 @@ mod tests {
                 false,
             ),
             (
+                Box::new(SubmitError::UnknownLane { lane: "x".into() }),
+                "declare it",
+                false,
+            ),
+            (
                 Box::new(SubmitError::Duplicate { existing: id }),
                 "idempotency",
                 false,
@@ -747,6 +779,16 @@ mod tests {
             (
                 Box::new(BuildError::LaneWeight { lane: "l".into() }),
                 "weight 0",
+                false,
+            ),
+            (
+                Box::new(BuildError::LaneName { lane: "a b".into() }),
+                "declared twice",
+                false,
+            ),
+            (
+                Box::new(BuildError::TooManyLanes { limit: 64 }),
+                "at most 64",
                 false,
             ),
             (
