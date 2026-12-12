@@ -4,7 +4,7 @@
 mod cron;
 mod wheel;
 
-pub(crate) use cron::Cron;
+pub use cron::Cron;
 #[cfg(fuzzing)]
 pub(crate) use cron::check as cron_check;
 pub(crate) use wheel::Wheel;
