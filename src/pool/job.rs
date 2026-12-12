@@ -258,6 +258,37 @@ impl Job {
             .checked_add(Duration::from_micros(self.extra.deadline))
     }
 
+    /// Whether this job's result will be dropped: [`Pool::abandon`] gave up
+    /// on it, or [`Pool::shutdown`]'s deadline passed while it ran. A
+    /// long handler can check it between steps and return early; whatever
+    /// it returns then is ignored. One relaxed load of the worker's own
+    /// record.
+    ///
+    /// [`Pool::abandon`]: crate::Pool::abandon
+    /// [`Pool::shutdown`]: crate::Pool::shutdown
+    ///
+    /// ```
+    /// # use task_io::{Fail, Job, Pool};
+    /// # let pool = Pool::builder().workers(1..=1).build()?;
+    /// pool.register("export", |job: &Job| {
+    ///     for _chunk in 0..1_000 {
+    ///         if job.is_abandoned() {
+    ///             return Ok(()); // ignored: nobody waits for this result
+    ///         }
+    ///         // ... write one chunk ...
+    ///     }
+    ///     Ok(())
+    /// })?;
+    /// # pool.shutdown(std::time::Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn is_abandoned(&self) -> bool {
+        self.shared
+            .workers
+            .get(self.slot)
+            .is_some_and(|r| r.dropping())
+    }
+
     /// Submits a follow-up job from inside a handler, as
     /// [`Pool::submit`](crate::Pool::submit) does.
     ///

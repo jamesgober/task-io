@@ -44,11 +44,13 @@ pub mod store;
 mod time;
 
 pub use error::{
-    BuildError, CancelError, CronError, Error, LeaseError, RegisterError, ReplayError,
-    ShutdownError, StoreError, SubmitError,
+    AbandonError, BuildError, CancelError, CronError, Error, LeaseError, RegisterError,
+    ReplayError, ShutdownError, StoreError, SubmitError,
 };
 pub use job::{Fail, JobId, ParseJobIdError};
-pub use pool::{Builder, Dlq, Job, JobBuilder, Pool, ScheduleId, ShutdownReport};
+pub use pool::{
+    Builder, Disposition, Dlq, Job, JobBuilder, Pool, Running, ScheduleId, ShutdownReport, WorkerId,
+};
 pub use retry::RetryPolicy;
 
 /// Entry points for the fuzz targets in `fuzz/`, built only under

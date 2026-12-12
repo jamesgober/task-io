@@ -18,6 +18,15 @@
   `ShutdownError`, and `StoreError` (with `is_transient`, so a remote store's
   network failures are retried and its permanent ones surfaced). Every one is
   `#[non_exhaustive]`, keeps its cause as the source, and says what to do.
+- `Pool::running` and `Pool::running_job`: the jobs the workers are running
+  now (id, handler, lane, attempt, deadline, abandoned, and the `WorkerId`),
+  read from the workers' records without a lock and with nothing added to
+  the job path.
+- `Pool::abandon`, `Pool::abandon_with` with `Disposition`, and
+  `AbandonError`: give up on a running job; its result is dropped when the
+  handler returns, and it goes to the dead-letter queue with the reason or
+  is discarded, never retried. The handler is not interrupted;
+  `Job::is_abandoned` lets it stop early.
 - `JobId`: an opaque 16-byte id made without a clock read or a shared write
   per job, printable and parseable as 32 hexadecimal digits.
 - `Fail` (`retry`, `retry_after`, `permanent`), with reasons kept to 1 KiB.

@@ -70,7 +70,7 @@ Every step is bounded. A token mismatch at `complete`, `retry`, or `dead_letter`
 
 ## 4. Workers and parking
 
-- A worker loops: take a batch from its lane choice, run each job, write its health record (plain relaxed stores, its own cache line), repeat.
+- A worker loops: take a batch from its lane choice, run each job, write its health record (its own cache line), repeat. The record (D-047) holds the running job's first three words (id, handler, lane, attempt) and deadline, and a state word whose low two bits say idle, busy, fenced, or abandoned and whose rest counts the jobs started. The worker stores the words with release, then moves the state from idle to busy with a compare-and-swap it already made; a reader takes the words only if it sees busy with the same count before and after (a sequence lock), so `Pool::running` never mixes two jobs. `Pool::abandon` moves busy to abandoned under the record's reason lock; the worker's end-of-job compare-and-swap then fails, it drops the result, and files the job in the DLQ. Shutdown's fence swaps in fenced, and the worker exits instead. No clock is read per job: a start time comes from the controller's sampling (5.1). loom models in `pool/record.rs` check the read, the abandon, and abandon racing the fence.
 - **Adaptive spin** *(I-05: adopted, pending the gated run and the loom model)*: each worker keeps its own average of how long it waited for its next job (read on its idle path only; nothing is added to submit). While that average is under the spin cap (default 200 us, configurable), one worker at a time spins for up to twice it before parking, holding the searching count so a submit does not also wake a parked worker. Cost, measured on R1: about one core (0.92) while jobs arrive 100 us apart, none once gaps pass the cap; an idle pool still uses no CPU. Gain: W-02's idle loop p99 0.6 to 4.9 us against 13.8 to 17 us for the competitors, which is the OS wake time (I-34).
 - With nothing to do, it announces itself idle (one bit in an idle mask), re-checks the lanes, then parks through `std::thread::park` (I-34: parking on the word directly gained nothing on Windows; Linux pending). A submitter that sees idle bits after publishing wakes exactly one worker, unless a worker is already searching. The announce, re-check, and wake are ordered with sequentially consistent fences, so no wakeup is lost (loom model required).
 - Placement: workers are pinned or hinted to core complexes so a lane's workers share an L3 when the load fits *(pending I-05, I-06)*.
@@ -81,7 +81,7 @@ Every step is bounded. A token mismatch at `complete`, `retry`, or `dead_letter`
 
 | Input | From |
 |---|---|
-| per worker: state, current job start, jobs done, failures, panics, busy time | the worker's health record |
+| per worker: state, current job (id, handler, lane, attempt, deadline), jobs done, failures, panics, busy time | the worker's health record; a job's start is the first sample that saw it, since workers read no clock per job (D-047) |
 | per worker: CPU time | `sys/` per-thread CPU clock |
 | per lane: depth, oldest ready age, arrivals, completions | lane counters |
 | per handler: failure rate, mean and spread of job time | aggregated from health records |
