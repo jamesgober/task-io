@@ -152,6 +152,12 @@ pub(crate) fn lane(w: &Words) -> u8 {
     (w[2] >> 16) as u8
 }
 
+/// Handler, lane, and attempt from a job's word 2.
+#[inline]
+pub(crate) fn word2(w2: u64) -> (u32, u8, u32) {
+    ((w2 & 0xFFFF) as u32, (w2 >> 16) as u8, (w2 >> 32) as u32)
+}
+
 /// Reads a job's header.
 pub(crate) fn read(w: &Words) -> Head {
     let mut b = [0u8; 16];
@@ -172,9 +178,9 @@ pub(crate) fn read(w: &Words) -> Head {
     };
     Head {
         id: JobId::from_bytes(b),
-        handler: (w[2] & 0xFFFF) as u32,
-        lane: lane(w),
-        attempt: (w[2] >> 32) as u32,
+        handler: word2(w[2]).0,
+        lane: word2(w[2]).1,
+        attempt: word2(w[2]).2,
         body,
         extra,
     }

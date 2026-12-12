@@ -31,7 +31,7 @@ The local pipeline, in memory, is what `0.3.0` locks; every item below is in it 
 
 | Area | Items | In |
 |---|---|---|
-| Pool | `Pool::new`, `Pool::builder`, `register`, `shutdown` (drains), `health` | 0.3.0 |
+| Pool | `Pool::new`, `Pool::builder`, `register`, `shutdown` (drains), `health`, `running`, `running_job`, `abandon`, `abandon_with` (`Disposition`), `WorkerId`, `Job::is_abandoned` | 0.3.0 |
 | Submitting | `submit`, `try_submit`, `submit_after`, `submit_at`, `job` (`JobBuilder`: lane, key, deadline, attempts), `cancel` | 0.3.0 |
 | Schedules | `cron`, `unschedule` | 0.3.0 |
 | Failures | `Fail::retry`, `Fail::retry_after`, `Fail::permanent`, `RetryPolicy`, retry budgets, circuit breakers, `Dlq` | 0.3.0 |
@@ -95,6 +95,10 @@ impl Pool {
     pub fn cancel(&self, id: JobId) -> Result<Cancelled, CancelError>;
 
     pub fn health(&self) -> Health;
+    pub fn running(&self) -> Vec<Running>;
+    pub fn running_job(&self, id: JobId) -> Option<Running>;
+    pub fn abandon(&self, id: JobId, reason: &str) -> Result<(), AbandonError>;
+    pub fn abandon_with(&self, id: JobId, reason: &str, then: Disposition) -> Result<(), AbandonError>;
     pub fn dlq(&self) -> Dlq<'_>;
 
     pub fn shutdown(self, deadline: Duration) -> Result<ShutdownReport, ShutdownError>;
@@ -112,6 +116,10 @@ impl Pool {
 | `job` | The Tier 2 builder for one job (lane, key, deadline, tenant, attempts). |
 | `cron` | Runs `name` on a schedule. Five fields (minute, hour, day of month, month, day of week) or six with seconds first: lists, ranges, steps, month and day names, 0 or 7 for Sunday, and `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`; at most 256 bytes of ASCII. Evaluated in UTC. A day-of-month and day-of-week both set means either matches (Vixie rule). An expression that can never fire is refused, and so are an unknown handler, a payload over the limit, and a pool that is shutting down (`CronError::Submit`); a pool holds at most 65,536 schedules (`CronError::TooMany`). A tick never runs before its second begins by the wall clock; a clock set back never runs a tick twice; a schedule several ticks behind (the clock set forward, or a lane that stayed full) runs once, then goes on from its next tick after the present. While any schedule waits, the timer reads the wall clock at least once a second, so a tick runs at most about a second late after a clock step. `unschedule` stops a schedule: no tick of it is submitted after it returns, and one already submitted still runs. Each tick is submitted with an idempotency key made of the handler name, the expression, a hash of the payload, and the tick's time, so several pools sharing one store, each with the same schedule registered, run each tick once. A tick missed while no pool ran is not replayed; the next one runs. |
 | `cancel` | Cancels a job that has not started. A job that already started is not interrupted; the result says which (`Cancelled::NotStarted`, `Cancelled::AlreadyRunning`, `Cancelled::AlreadyDone`). |
+| `running` | The jobs the workers are running now, one entry per busy worker: id, handler, lane, attempt, deadline, whether it was abandoned, and the worker. A snapshot read from the workers' records without a lock and with nothing added to the job path; it allocates the list. No start time: keeping one would read the clock on every job (10 to 20 ns, about a tenth of a job's cost); a watchdog compares the deadline with the time, or remembers when it first saw an id; the controller reports a sampled start. |
+| `running_job` | The entry `running` would list for one id, or `None` if no worker runs it, found without building the list; it allocates only the two names, and only when it finds the job. For a watchdog that asks about one job when its own lease or timeout fires. |
+| `abandon` | Gives up on a running job: its result is dropped when the handler returns, and it goes to the DLQ with `"abandoned: {reason}"` (reason cut to 256 bytes) as its last attempt, never retried, never counted done, replayable. The handler is not interrupted (a thread cannot be stopped safely) and its worker serves nothing else until it returns; a handler that may never return belongs in an isolated worker. Abandoning again keeps the first reason. A job abandoned and still running at shutdown's deadline is listed in the report as abandoned instead of dead-lettered, never both. `AbandonError::NotRunning` when no worker runs the id; a job not yet started is cancelled instead. |
+| `abandon_with` | `abandon` with a choice of what becomes of the job when its handler returns: `Disposition::DeadLetter` (what `abandon` does) or `Disposition::Drop`, which discards it, with no DLQ entry and no retry, for a caller that keeps its own copy and dispatches the work again. Abandoning again keeps the first reason and disposition. A worker held by a handler that never returns is replaced by the controller, within a configurable cap on such threads per handler (PLAN 5.4's zombie cap); until the controller ships, the worker serves nothing else until the handler returns. |
 | `health` | A snapshot of the pool, lanes, workers, and controller. Never blocks the job path. |
 | `shutdown` | Stops accepting jobs, then drains: workers keep running jobs that are already due, in lane order, until none is left or `deadline` passes. Jobs not started by then (and delayed jobs not yet due) go back to the store, which for the memory store means they end with the pool; the report lists them, so a caller can keep them. Joins every worker. A handler still running at the deadline is reported as abandoned (its result will be fenced off). Calling it from inside a handler returns `ShutdownError::FromHandler`. |
 
@@ -132,6 +140,24 @@ pub struct ShutdownReport {
     pub returned: Vec<JobId>,     // not started by the deadline, handed back to the store
     pub abandoned: Vec<JobId>,    // still running at the deadline; results fenced off
 }
+
+#[non_exhaustive]
+pub struct Running {
+    pub id: JobId,
+    pub handler: String,
+    pub lane: String,
+    pub attempt: u32,                 // from 1
+    pub deadline: Option<Instant>,    // from JobBuilder::deadline
+    pub abandoned: bool,              // abandon was called; the handler has not returned
+    pub worker: WorkerId,
+}
+
+// Opaque, small, stable for the worker's life; a replacement worker gets a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WorkerId(/* private */);   // Display: "w3"
+
+#[non_exhaustive]
+pub enum Disposition { DeadLetter, Drop }
 ```
 
 A `JobId` is opaque: compare it, store it, print it, parse it back, and nothing else; it carries no time and no order a caller may rely on. task-io makes it without asking anyone and without reading the clock: the first 8 bytes come from one process-wide 64-bit space that each submitting thread reserves in blocks of 2^20 ids and counts through on its own, the last 8 are a random value chosen when the pool starts (from the standard library's hasher keys, no dependency). Within a pool no two ids are equal; pools on many nodes writing to one store do not collide in practice. Making one is two plain increments on the submitting thread: no clock read, and one shared atomic add per 2^20 jobs. Stores keep the 16 bytes as they are, and keep their own order (the DLQ lists oldest first by the store's order, not by id). Cost: 8 bytes more per job than a `u64` id, in the job slot and in every durable record.
@@ -159,6 +185,7 @@ impl Job {
     pub fn key(&self) -> Option<&[u8]>;
     pub fn lane(&self) -> &str;
     pub fn deadline(&self) -> Option<Instant>;
+    pub fn is_abandoned(&self) -> bool;       // its result will be dropped: stop early
     pub fn extend_lease(&self) -> Result<(), LeaseError>;  // long handlers keep their lease
     pub fn submit(&self, name: &str, payload: &[u8]) -> Result<JobId, SubmitError>; // follow-up jobs
 }
@@ -175,7 +202,7 @@ impl Fail {
 }
 ```
 
-`key` and `extend_lease` arrive with idempotency keys and leases; `id`, `name`, `payload`, `attempt`, `lane`, `deadline`, and `submit` ship now. `deadline` is the time the job became due plus the deadline it was submitted with (`None` without one); a job whose deadline has passed still runs, and the handler decides what a late run is worth (D-041).
+`key` and `extend_lease` arrive with idempotency keys and leases; `id`, `name`, `payload`, `attempt`, `lane`, `deadline`, `is_abandoned`, and `submit` ship now. `is_abandoned` is true once `Pool::abandon` gave up on the job or shutdown's deadline passed while it ran: whatever the handler returns then is ignored, so a long handler can check it between steps and stop. It is one relaxed load of the worker's own record. `deadline` is the time the job became due plus the deadline it was submitted with (`None` without one); a job whose deadline has passed still runs, and the handler decides what a late run is worth (D-041).
 
 - A handler is any `Fn(&Job) -> Result<(), Fail> + Send + Sync + 'static`, a plain function or a closure.
 - `Fail::retry` is temporary: the job is retried with exponential backoff and full jitter, inside the handler's retry budget. `Fail::permanent` sends it to the DLQ at once.
@@ -338,6 +365,7 @@ Every error type is `#[non_exhaustive]`, implements `std::error::Error`, and nam
 | `RegisterError` | `AlreadyRegistered { name }`, `InvalidName { name }`, `IsolationUnavailable`, `TooMany { limit }` (1,024 handlers per pool, D-039) |
 | `CronError` | `Parse { at, reason }`, `NeverFires`, `UnknownSchedule`, `TooMany { limit }`, `Submit(SubmitError)` |
 | `CancelError` | `UnknownJob`, `Store(StoreError)` |
+| `AbandonError` | `NotRunning` |
 | `LeaseError` | `Expired` (the job was handed to another worker; stop and return) |
 | `ReplayError` | `NotInDlq`, `Store(StoreError)`, `Submit(SubmitError)` (the lane is full or the pool is shutting down; the job stays in the DLQ) |
 | `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }` (0 or above 1,000), `LaneName { lane }` (empty, over 64 bytes, a character other than ASCII letters, digits, and `-_.:`, or declared twice), `TooManyLanes { limit }` (64, `"default"` included), `LaneCapacity` (0 or above 16,777,216), `DelayedCapacity` (below 1,024 or above 16,777,216, D-040), `PayloadLimit`, `Retries { reason }`, `Durable(std::io::Error)`, `Threads(std::io::Error)` (the OS refused a pool thread) |
