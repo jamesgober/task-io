@@ -12,6 +12,7 @@
 - [What `0.3.0` ships](#what-030-ships)
 - [Tier 1: the defaults](#tier-1-the-defaults)
 - [`Pool`](#pool)
+- [`Cron`](#cron)
 - [Handlers, `Job`, and `Fail`](#handlers-job-and-fail)
 - [`JobBuilder`](#jobbuilder)
 - [`Builder`](#builder)
@@ -33,7 +34,7 @@ The local pipeline, in memory, is what `0.3.0` locks; every item below is in it 
 |---|---|---|
 | Pool | `Pool::new`, `Pool::builder`, `register`, `shutdown` (drains), `health` | 0.3.0 |
 | Submitting | `submit`, `try_submit`, `submit_after`, `submit_at`, `job` (`JobBuilder`: lane, key, deadline, attempts), `cancel` | 0.3.0 |
-| Schedules | `cron`, `unschedule` | 0.3.0 |
+| Schedules | `cron`, `unschedule`, `Cron` (`parse`, `next_after`, `FromStr`) | 0.3.0 |
 | Failures | `Fail::retry`, `Fail::retry_after`, `Fail::permanent`, `RetryPolicy`, retry budgets, circuit breakers, `Dlq` | 0.3.0 |
 | Idempotency | `JobBuilder::key`, `Builder::dedupe_window` | 0.3.0 |
 | Seams | `Store` with the memory store and the conformance suite, `EventSink` | 0.3.0 |
@@ -143,6 +144,30 @@ pub fn worker_main();
 ```
 
 Call first thing in `main`. In a normal start it returns at once. When the process was started by task-io as an isolated worker, it serves jobs and exits without returning. *(pending I-25)*
+
+---
+
+## `Cron`
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cron { /* private */ }
+
+impl Cron {
+    pub fn parse(expr: &str) -> Result<Cron, CronError>;
+    pub fn next_after(&self, after: i64) -> Option<i64>;
+}
+impl FromStr for Cron { type Err = CronError; }
+```
+
+The parser and next-fire search that `Pool::cron` uses, for callers that plan their own ticks (a store that schedules across nodes, a page that shows the next run). The grammar, the 256-byte ASCII limit, the Vixie day rule, and UTC are the same as for `Pool::cron` above; `"..".parse::<Cron>()` is `Cron::parse`. `parse` refuses an expression that can never fire (`CronError::NeverFires`) and reports the byte offset of any other problem (`CronError::Parse`). `next_after` takes and returns Unix seconds, UTC, and gives the first matching second strictly after its argument; it returns `None` only for an argument more than 2^60 seconds from 1970, so for any real time it is `Some`. It jumps field by field (at most a few hundred steps for the rarest expression), never allocates, and never panics. A `Cron` is about 40 bytes and is not `Copy`, so a time-zone option can be added later without breaking callers.
+
+```rust
+use task_io::Cron;
+
+let cron = Cron::parse("*/15 9 * * mon-fri")?;
+assert_eq!(cron.next_after(1_796_634_300), Some(1_796_634_900)); // Mon 2026-12-07 09:05 -> 09:15 UTC
+```
 
 ---
 
