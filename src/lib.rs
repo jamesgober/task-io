@@ -26,8 +26,10 @@
 //! with its conformance suite, and the first slices of the [`Pool`]: lanes
 //! with weights ([`Builder::lane`]), a fixed worker count, delayed jobs,
 //! per-job deadlines and attempt limits ([`JobBuilder`]), cron schedules
-//! ([`Pool::cron`]), retries with backoff, the dead-letter queue, and
-//! shutdown with a deadline. Tenant quotas, idempotency keys, leases,
+//! ([`Pool::cron`], and [`Cron`] for fire times outside a pool), retries
+//! with backoff, the dead-letter queue, a view of running jobs with a way
+//! to give up on one ([`Pool::running`], [`Pool::abandon`]), and shutdown
+//! with a deadline. Tenant quotas, idempotency keys, leases,
 //! events, health, and the controller follow.
 
 #![doc(html_root_url = "https://docs.rs/task-io")]
@@ -52,6 +54,7 @@ pub use pool::{
     Builder, Disposition, Dlq, Job, JobBuilder, Pool, Running, ScheduleId, ShutdownReport, WorkerId,
 };
 pub use retry::RetryPolicy;
+pub use time::Cron;
 
 /// Entry points for the fuzz targets in `fuzz/`, built only under
 /// `--cfg fuzzing` (which `cargo fuzz` sets). Not part of the API.

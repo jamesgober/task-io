@@ -18,6 +18,9 @@
   `ShutdownError`, and `StoreError` (with `is_transient`, so a remote store's
   network failures are retried and its permanent ones surfaced). Every one is
   `#[non_exhaustive]`, keeps its cause as the source, and says what to do.
+- `Cron`: the cron parser and next-fire search, public (`Cron::parse`,
+  `FromStr`, `Cron::next_after` in Unix seconds, UTC), for callers that plan
+  their own ticks. The same grammar and limits as `Pool::cron`.
 - `Pool::running` and `Pool::running_job`: the jobs the workers are running
   now (id, handler, lane, attempt, deadline, abandoned, and the `WorkerId`),
   read from the workers' records without a lock and with nothing added to
