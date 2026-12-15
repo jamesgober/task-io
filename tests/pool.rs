@@ -1101,7 +1101,21 @@ fn gated(
     std::sync::mpsc::Sender<bool>,
     Arc<AtomicUsize>,
 ) {
-    let pool = Pool::builder()
+    gated_with(workers, Pool::builder())
+}
+
+/// [`gated`], from a builder with other settings.
+#[allow(clippy::type_complexity)]
+fn gated_with(
+    workers: usize,
+    builder: task_io::Builder,
+) -> (
+    Pool,
+    std::sync::mpsc::Receiver<JobId>,
+    std::sync::mpsc::Sender<bool>,
+    Arc<AtomicUsize>,
+) {
+    let pool = builder
         .workers(workers..=workers)
         .retries(fast_retries(5))
         .build()
@@ -1428,4 +1442,277 @@ fn a_handler_sees_it_was_abandoned_and_can_stop_early() {
     eventually("the fenced handler stops early", || {
         saw.load(Ordering::SeqCst)
     });
+}
+
+#[test]
+fn a_key_refuses_its_duplicate_while_in_flight_and_within_the_window_after() {
+    // Long enough for the checks inside it to finish first, under Miri too.
+    let window = Duration::from_millis(if cfg!(miri) { 30_000 } else { 300 });
+    let (pool, started, gate, _) = gated_with(1, Pool::builder().dedupe_window(window));
+    let first = pool.job("gate", b"a").key("order-1").submit().unwrap();
+    // Queued, then running: refused both times, naming the first job.
+    let dup = || pool.job("gate", b"b").key("order-1").submit();
+    assert!(matches!(dup(), Err(SubmitError::Duplicate { existing }) if existing == first));
+    assert_eq!(started.recv().unwrap(), first);
+    assert!(matches!(dup(), Err(SubmitError::Duplicate { existing }) if existing == first));
+    gate.send(true).unwrap();
+    // Another key is unaffected. With one worker, the next job starts only
+    // after the first one's completion is recorded.
+    let other = pool.job("gate", b"c").key("order-2").submit().unwrap();
+    assert_eq!(started.recv().unwrap(), other);
+    let done_at = Instant::now();
+    // Completed: still refused until the window has passed.
+    assert!(matches!(dup(), Err(SubmitError::Duplicate { existing }) if existing == first));
+    gate.send(true).unwrap();
+    while done_at.elapsed() < window + Duration::from_millis(50) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let again = pool.job("gate", b"d").key("order-1").submit().unwrap();
+    assert_ne!(again, first);
+    assert_eq!(started.recv().unwrap(), again);
+    gate.send(true).unwrap();
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_key_rides_through_retries_and_a_dead_letter_frees_it_for_a_new_submit() {
+    let (pool, started, gate, _) = gated(1);
+    let id = pool.job("gate", b"x").key("k-retry").submit().unwrap();
+    assert_eq!(started.recv().unwrap(), id);
+    gate.send(false).unwrap(); // attempt 1 fails: a retry follows
+    assert_eq!(started.recv().unwrap(), id);
+    // While the retry runs, the key is still held.
+    assert!(matches!(
+        pool.job("gate", b"x").key("k-retry").try_submit(),
+        Err(SubmitError::Duplicate { .. })
+    ));
+    // Fail every remaining attempt (5 in all): the job is dead-lettered.
+    gate.send(false).unwrap();
+    for _ in 0..3 {
+        assert_eq!(started.recv().unwrap(), id);
+        gate.send(false).unwrap();
+    }
+    eventually("the job is dead-lettered", || pool.dlq().len() == 1);
+    // It never completed, so its key is free: a new submit is accepted,
+    // and then a replay of the dead job finds the key taken.
+    let fresh = pool.job("gate", b"x").key("k-retry").submit().unwrap();
+    assert!(matches!(
+        pool.dlq().replay(id),
+        Err(task_io::ReplayError::Submit(SubmitError::Duplicate { existing })) if existing == fresh
+    ));
+    assert_eq!(pool.dlq().len(), 1, "a refused replay keeps the dead job");
+    assert_eq!(started.recv().unwrap(), fresh);
+    gate.send(true).unwrap();
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_job_sees_its_key_on_every_attempt() {
+    let pool = Pool::builder()
+        .workers(1..=1)
+        .retries(fast_retries(3))
+        .build()
+        .unwrap();
+    type Seen = Vec<(u32, Option<Vec<u8>>)>;
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let s = seen.clone();
+    pool.register("k", move |job: &Job| {
+        s.lock()
+            .unwrap()
+            .push((job.attempt(), job.key().map(<[u8]>::to_vec)));
+        if job.attempt() < 2 {
+            Err(Fail::retry("once more"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    pool.register("plain", |job: &Job| {
+        assert!(job.key().is_none());
+        Ok(())
+    })
+    .unwrap();
+    pool.submit("plain", b"").unwrap();
+    // A payload over the inline size and one under it.
+    pool.job("k", &[7u8; 200])
+        .key([0u8, 255, 1])
+        .submit()
+        .unwrap();
+    eventually("both attempts ran", || seen.lock().unwrap().len() == 2);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![(1, Some(vec![0, 255, 1])), (2, Some(vec![0, 255, 1]))]
+    );
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_refused_or_dropped_job_frees_its_key() {
+    let (pool, started, gate, _) = gated_with(1, Pool::builder().lane_capacity(1));
+    let running = pool.submit("gate", b"").unwrap();
+    assert_eq!(started.recv().unwrap(), running);
+    // Fill the lane (its ring may round its capacity up).
+    let mut queued = 0;
+    while pool.try_submit("gate", b"").is_ok() {
+        queued += 1;
+    }
+    assert!(matches!(
+        pool.job("gate", b"").key("k-full").try_submit(),
+        Err(SubmitError::Full { .. })
+    ));
+    gate.send(true).unwrap();
+    for _ in 0..queued {
+        let _ = started.recv().unwrap();
+        gate.send(true).unwrap();
+    }
+    // The refused submit left the key free.
+    let keyed = pool.job("gate", b"").key("k-full").submit().unwrap();
+    assert_eq!(started.recv().unwrap(), keyed);
+    pool.abandon_with(keyed, "redispatch", task_io::Disposition::Drop)
+        .unwrap();
+    gate.send(true).unwrap();
+    // One worker: once the next job starts, the dropped one is settled.
+    let next = pool.submit("gate", b"").unwrap();
+    assert_eq!(started.recv().unwrap(), next);
+    gate.send(true).unwrap();
+    let again = pool.job("gate", b"").key("k-full").submit().unwrap();
+    assert_eq!(started.recv().unwrap(), again);
+    gate.send(true).unwrap();
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_delayed_job_holds_its_key_until_it_runs() {
+    let pool = Pool::builder().workers(1..=1).build().unwrap();
+    pool.register("h", |_: &Job| Ok(())).unwrap();
+    let id = pool
+        .job("h", b"")
+        .key("k-later")
+        .after(Duration::from_secs(60))
+        .submit()
+        .unwrap();
+    assert!(matches!(
+        pool.job("h", b"").key("k-later").submit(),
+        Err(SubmitError::Duplicate { existing }) if existing == id
+    ));
+    let report = pool.shutdown(Duration::from_millis(50)).unwrap();
+    assert_eq!(report.returned, vec![id]);
+}
+
+#[test]
+fn a_key_is_one_to_128_bytes() {
+    let pool = Pool::builder().workers(1..=1).build().unwrap();
+    pool.register("h", |_: &Job| Ok(())).unwrap();
+    assert!(matches!(
+        pool.job("h", b"").key("").submit(),
+        Err(SubmitError::BadKey { len: 0, limit: 128 })
+    ));
+    assert!(matches!(
+        pool.job("h", b"").key([1u8; 129]).submit(),
+        Err(SubmitError::BadKey {
+            len: 129,
+            limit: 128
+        })
+    ));
+    pool.job("h", b"").key([1u8; 128]).submit().unwrap();
+    // The last call wins.
+    pool.job("h", b"")
+        .key([2u8; 129])
+        .key("fine")
+        .submit()
+        .unwrap();
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn many_threads_racing_one_key_get_exactly_one_job_accepted_and_run() {
+    let keys: usize = if cfg!(miri) { 3 } else { 200 };
+    let threads = 4;
+    let pool = Arc::new(
+        Pool::builder()
+            .workers(2..=2)
+            .lane_capacity(4_096)
+            .build()
+            .unwrap(),
+    );
+    let runs: Arc<Mutex<HashMap<Vec<u8>, u32>>> = Arc::default();
+    {
+        let runs = runs.clone();
+        pool.register("once", move |job: &Job| {
+            *runs
+                .lock()
+                .unwrap()
+                .entry(job.key().unwrap_or_default().to_vec())
+                .or_default() += 1;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let accepted: Vec<Vec<(usize, JobId)>> = (0..threads)
+        .map(|_| {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                let mut mine = Vec::new();
+                for k in 0..keys {
+                    let key = format!("key-{k}");
+                    if let Ok(id) = pool.job("once", b"").key(&key).submit() {
+                        mine.push((k, id));
+                    }
+                }
+                mine
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+    let mut per_key = vec![0; keys];
+    for (k, _) in accepted.iter().flatten() {
+        per_key[*k] += 1;
+    }
+    // A key may be accepted again only after its first job completed and
+    // the window passed; with the default 24 h window, once.
+    assert!(per_key.iter().all(|&n| n == 1), "{per_key:?}");
+    eventually("every accepted job runs", || {
+        runs.lock().unwrap().len() == keys
+    });
+    assert!(runs.lock().unwrap().values().all(|&n| n == 1));
+    if let Ok(pool) = Arc::try_unwrap(pool) {
+        pool.shutdown(Duration::from_secs(5)).unwrap();
+    }
+}
+
+#[test]
+fn past_its_capacity_the_pool_forgets_the_oldest_completed_keys() {
+    let pool = Pool::builder()
+        .workers(1..=1)
+        .dedupe_capacity(16)
+        .build()
+        .unwrap();
+    let done = Arc::new(AtomicUsize::new(0));
+    let d = done.clone();
+    pool.register("h", move |_: &Job| {
+        d.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .unwrap();
+    let n = 400;
+    for i in 0..n {
+        pool.job("h", b"").key(format!("k{i}")).submit().unwrap();
+    }
+    // One worker: once a job after them runs, every completion is recorded.
+    pool.submit("h", b"").unwrap();
+    eventually("all ran", || done.load(Ordering::SeqCst) == n + 1);
+    // The newest are still remembered (16 shards of 1: at least the last
+    // one in each shard); the oldest were forgotten and are accepted again.
+    assert!(pool.job("h", b"").key("k0").submit().is_ok());
+    let refused = (n - 50..n)
+        .filter(|i| pool.job("h", b"").key(format!("k{i}")).submit().is_err())
+        .count();
+    assert!(
+        (1..=16).contains(&refused),
+        "{refused} of the newest refused"
+    );
+    pool.shutdown(Duration::from_secs(5)).unwrap();
 }

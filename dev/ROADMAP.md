@@ -54,14 +54,14 @@ Exit: W, D, R, and K benchmarks pass the gate on R1 and R2 (W-12, W-13, W-14 inc
 - [ ] Workers: placement by topology (`sys/` for Linux, Windows, macOS), batch dequeue, parking, health records (loom model of the read protocol) (Health records for the running job, with loom models of the read and abandon protocol, done in D-047; the controller's counters join them with the controller.)
 - [ ] Controller: signals (backlog, queue wait, rates, busy vs blocked from per-thread CPU time, slow-worker detection), scaling with hysteresis, cooldown, and rate cap, repair (slow, stuck, failing, dead), the zombie cap, events, idle parking, self-restart.
 - [ ] Lanes with weights, deficit round robin, aging, tenant quotas. (Weights and deficit round robin done, D-044; aging waits on I-19's measurement; tenant quotas come with the tenant field.)
-- [ ] `Pool`, `Builder`, `register`, `submit`, `try_submit`, `submit_after`, `submit_at`, `cron`, the job builder, `health`. (All but `health` done; `cron` and `unschedule` in D-043, whose ticks take their idempotency key with the dedupe window below.)
+- [ ] `Pool`, `Builder`, `register`, `submit`, `try_submit`, `submit_after`, `submit_at`, `cron`, the job builder, `health`. (All but `health` done; `cron` and `unschedule` in D-043, whose ticks take their idempotency key with the store integration, D-048.)
 - [x] Back-pressure with a deadline. (`submit` waits for room up to the job's deadline, 1 s by default, then `SubmitError::Full`; `try_submit` never waits; D-041. Admission by expected wait, I-29, is a separate experiment.)
 - [ ] Timer wheel for delayed jobs; cron parser (fuzz target first) and next-fire, with DST and leap-day tests. (Wheel, parser, next fire, leap-day tests, and the fuzz target done, D-040 and D-042; DST tests wait on a time-zone option, which the `0.3.0` API does not have: it evaluates in UTC.)
 - [ ] Failure classification, retries with backoff and full jitter, retry budgets, circuit breakers.
 - [x] DLQ with attempt history; inspection and replay.
-- [ ] Idempotency keys and the dedupe window. (Cron ticks get their key here: handler, expression, payload hash, and tick time, D-033.)
+- [x] Idempotency keys and the dedupe window. (D-048. Cron ticks take their key, D-033, with the store integration below: one pool already runs each tick once, D-043.)
 - [ ] Leases and fencing tokens.
-- [ ] `Store` trait, the memory store, and the store conformance suite.
+- [ ] `Store` trait, the memory store, and the store conformance suite. (Cron ticks get their idempotency key here: handler, expression, payload hash, and tick time, D-033, D-048.)
 - [ ] `EventSink`, job and worker events, per-worker counters, histograms; a full DLQ hands its evicted oldest entry to the sink (PLAN 5.15; until then it is dropped, D-039).
 - [ ] `sim` feature: deterministic clock, interleaving, load patterns, store faults.
 - [ ] Shutdown with deadline. (Done for the pool without a store, D-039; unstarted jobs go back to the store with the store integration.)

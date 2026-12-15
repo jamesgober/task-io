@@ -28,9 +28,10 @@
 //! per-job deadlines and attempt limits ([`JobBuilder`]), cron schedules
 //! ([`Pool::cron`], and [`Cron`] for fire times outside a pool), retries
 //! with backoff, the dead-letter queue, a view of running jobs with a way
-//! to give up on one ([`Pool::running`], [`Pool::abandon`]), and shutdown
-//! with a deadline. Tenant quotas, idempotency keys, leases,
-//! events, health, and the controller follow.
+//! to give up on one ([`Pool::running`], [`Pool::abandon`]), idempotency
+//! keys with a dedupe window ([`JobBuilder::key`]), and shutdown with a
+//! deadline. Tenant quotas, leases, events, health, and the controller
+//! follow.
 
 #![doc(html_root_url = "https://docs.rs/task-io")]
 #![cfg_attr(docsrs, feature(doc_cfg))]

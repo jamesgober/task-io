@@ -30,6 +30,13 @@
   handler returns, and it goes to the dead-letter queue with the reason or
   is discarded, never retried. The handler is not interrupted;
   `Job::is_abandoned` lets it stop early.
+- Idempotency keys: `JobBuilder::key` (1 to 128 bytes) and `Job::key`. A
+  job whose key is in flight, or completed within the dedupe window, is
+  refused with `SubmitError::Duplicate` naming the job that holds it; a job
+  that does not complete frees its key. `Builder::dedupe_window` (24 hours by
+  default) and `Builder::dedupe_capacity` (262,144 completed keys by
+  default) bound it; new errors `SubmitError::BadKey` and
+  `BuildError::DedupeCapacity`. Jobs without a key pay nothing for it.
 - `JobId`: an opaque 16-byte id made without a clock read or a shared write
   per job, printable and parseable as 32 hexadecimal digits.
 - `Fail` (`retry`, `retry_after`, `permanent`), with reasons kept to 1 KiB.

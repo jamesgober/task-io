@@ -1,6 +1,7 @@
 //! What does not ride in a ring cell: payloads over 64 bytes, or over 48
 //! bytes for a job submitted with options through
-//! [`JobBuilder`](super::JobBuilder), together with those options. Kept in
+//! [`JobBuilder`](super::JobBuilder), together with those options, and
+//! every job with an idempotency key, with its key. Kept in
 //! a sharded slab while the job waits, and found again by a 64-bit key the
 //! job carries (PLAN D-039, D-041).
 //!
@@ -11,16 +12,25 @@
 //! here, with or without options.
 
 use std::cell::Cell;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub(crate) use super::cell::Extra;
 
 const SHARDS: usize = 16;
 
+/// What the slab keeps for one job.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Kept {
+    pub(crate) bytes: Box<[u8]>,
+    pub(crate) extra: Extra,
+    /// Its idempotency key, if it has one.
+    pub(crate) key: Option<Arc<[u8]>>,
+}
+
 #[derive(Default)]
 struct Shard {
-    slots: Vec<Option<(Box<[u8]>, Extra)>>,
+    slots: Vec<Option<Kept>>,
     free: Vec<u32>,
 }
 
@@ -61,17 +71,17 @@ impl Payloads {
         }
     }
 
-    /// Keeps `bytes` and `extra` and returns their key.
-    pub(crate) fn put(&self, bytes: Box<[u8]>, extra: Extra) -> u64 {
+    /// Keeps a job's payload, options, and key, and returns where.
+    pub(crate) fn put(&self, kept: Kept) -> u64 {
         let s = my_shard();
         let mut shard = lock(&self.shards[s]);
         let slot = match shard.free.pop() {
             Some(i) => {
-                shard.slots[i as usize] = Some((bytes, extra));
+                shard.slots[i as usize] = Some(kept);
                 i
             }
             None => {
-                shard.slots.push(Some((bytes, extra)));
+                shard.slots.push(Some(kept));
                 // At most one slot per job in flight, far below 2^32.
                 (shard.slots.len() - 1) as u32
             }
@@ -79,9 +89,9 @@ impl Payloads {
         ((s as u64) << 32) | u64::from(slot)
     }
 
-    /// Takes back the payload and options under `key`; `None` for a key it
-    /// never gave out or already took.
-    pub(crate) fn take(&self, key: u64) -> Option<(Box<[u8]>, Extra)> {
+    /// Takes back what is kept under `key`; `None` for a key it never gave
+    /// out or already took.
+    pub(crate) fn take(&self, key: u64) -> Option<Kept> {
         let shard = self.shards.get((key >> 32) as usize)?;
         let slot = key as u32;
         let mut shard = lock(shard);
@@ -102,17 +112,21 @@ mod tests {
             deadline: 9,
             max_attempts: 2,
         };
-        let a = p.put(vec![1u8; 100].into(), Extra::NONE);
-        let b = p.put(vec![2u8; 200].into(), opts);
+        let kept = |bytes: Vec<u8>, extra, key: Option<&str>| Kept {
+            bytes: bytes.into(),
+            extra,
+            key: key.map(|k| k.as_bytes().into()),
+        };
+        let a = p.put(kept(vec![1u8; 100], Extra::NONE, None));
+        let b = p.put(kept(vec![2u8; 200], opts, Some("order-9")));
         assert_ne!(a, b);
-        let (bytes, extra) = p.take(a).unwrap();
-        assert_eq!((&bytes[..], extra), (&[1u8; 100][..], Extra::NONE));
+        assert_eq!(p.take(a), Some(kept(vec![1u8; 100], Extra::NONE, None)));
         assert_eq!(p.take(a), None, "taken twice");
-        let c = p.put(vec![3u8; 1].into(), Extra::NONE);
+        let c = p.put(kept(vec![3u8; 1], Extra::NONE, None));
         assert_eq!(c, a, "freed slot not reused");
-        assert_eq!(p.take(b).map(|(b, e)| (b.len(), e)), Some((200, opts)));
+        assert_eq!(p.take(b), Some(kept(vec![2u8; 200], opts, Some("order-9"))));
         assert_eq!(p.take(u64::MAX), None);
-        assert_eq!(p.take(c).map(|(b, _)| b), Some(vec![3u8].into()));
+        assert_eq!(p.take(c).map(|k| k.bytes), Some(vec![3u8].into()));
         assert!(Extra::NONE.is_none() && !opts.is_none());
     }
 }

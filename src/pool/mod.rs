@@ -9,6 +9,7 @@
 
 mod builder;
 mod cell;
+mod dedupe;
 mod dlq;
 mod job;
 mod job_builder;
@@ -43,9 +44,11 @@ use crate::queue::Wake;
 use crate::retry::RetryPolicy;
 use crate::store::{Attempt, DeadJob};
 use cell::{Body, INLINE, Words};
+use dedupe::Dedupe;
+pub(crate) use dedupe::KEY_LIMIT;
 use dlq::{Dead, DeadLetters};
 use lane::Lanes;
-use payload::{Extra, Payloads};
+use payload::{Extra, Kept, Payloads};
 use record::{ABANDON_REASON_LIMIT, Abandon, Record};
 use registry::Registry;
 use schedule::{Schedules, Tick};
@@ -85,6 +88,8 @@ pub(crate) struct Shared {
     pub(crate) lanes: Lanes,
     pub(crate) wake: Wake,
     pub(crate) payloads: Payloads,
+    /// Idempotency keys in flight and done within the window (D-048).
+    dedupe: Dedupe,
     pub(crate) dead: DeadLetters,
     timer: Timer,
     /// Cron schedules: only `cron`, `unschedule`, and the timer thread
@@ -173,7 +178,11 @@ impl Shared {
         } else {
             0
         };
-        self.submit_index(handler, opts.lane, payload, wait, opts.extra(due))
+        let extra = opts.extra(due);
+        match opts.key {
+            None => self.submit_index(handler, opts.lane, payload, wait, extra),
+            Some(key) => self.submit_keyed(handler, opts.lane, payload, wait, extra, key),
+        }
     }
 
     /// `Job::submit`: marks the worker's record while it runs, so shutdown
@@ -217,7 +226,14 @@ impl Shared {
         } else {
             match cell::pack(id, handler, 1, payload, extra) {
                 Some(w) => w,
-                None => cell::outline(id, handler, 1, self.payloads.put(payload.into(), extra)),
+                None => {
+                    let kept = Kept {
+                        bytes: payload.into(),
+                        extra,
+                        key: None,
+                    };
+                    cell::outline(id, handler, 1, self.payloads.put(kept))
+                }
             }
         };
         if lane != 0 {
@@ -238,17 +254,70 @@ impl Shared {
         }
     }
 
+    /// [`submit_index`](Self::submit_index) for a job with an idempotency
+    /// key, kept apart so the plain path carries no key.
+    pub(crate) fn submit_keyed(
+        &self,
+        handler: u32,
+        lane: u8,
+        payload: &[u8],
+        wait: Option<Duration>,
+        extra: Extra,
+        key: Arc<[u8]>,
+    ) -> Result<JobId, SubmitError> {
+        if self.state() != RUNNING {
+            return Err(SubmitError::ShuttingDown);
+        }
+        if payload.len() > self.payload_limit {
+            return Err(SubmitError::TooLarge {
+                size: payload.len(),
+                limit: self.payload_limit,
+            });
+        }
+        let id = self.ids.next();
+        self.claim(Some(&key), id)?;
+        let mut words = self.encode(id, handler, 1, payload.into(), extra, Some(key));
+        cell::set_lane(&mut words, lane);
+        match self.push(&words, wait) {
+            Ok(()) => Ok(id),
+            Err(()) => Err(self.refused(&words, lane)),
+        }
+    }
+
+    /// Frees a job its lane did not take, and says why.
+    #[cold]
+    fn refused(&self, words: &Words, lane: u8) -> SubmitError {
+        self.free(words);
+        if self.state() == RUNNING {
+            SubmitError::Full {
+                lane: self.lanes.name(lane).into(),
+            }
+        } else {
+            SubmitError::ShuttingDown
+        }
+    }
+
     /// Pushes a job into its lane and wakes a worker; with `wait`, waits
-    /// for room until it passes or the pool stops running.
+    /// for room until it passes or the pool stops running. The first try
+    /// is inlined into every submit path; waiting is not.
+    #[inline(always)]
     fn push(&self, w: &Words, wait: Option<Duration>) -> Result<(), ()> {
         let lane = cell::lane(w);
         if self.lanes.push(lane, w) {
             self.wake.notify();
             return Ok(());
         }
-        let Some(wait) = wait else {
-            return Err(());
-        };
+        match wait {
+            None => Err(()),
+            Some(wait) => self.push_waiting(lane, w, wait),
+        }
+    }
+
+    /// [`push`](Self::push) once the lane was full: retries until `wait`
+    /// passes or the pool stops running.
+    #[cold]
+    #[inline(never)]
+    fn push_waiting(&self, lane: u8, w: &Words, wait: Duration) -> Result<(), ()> {
         // `None`: no deadline (the timer waits for room until the pool stops).
         let deadline = Instant::now().checked_add(wait);
         let mut pause = Duration::from_micros(20);
@@ -273,16 +342,34 @@ impl Shared {
         }
     }
 
-    /// Frees a job's large payload, if it has one.
+    /// Frees a job that will not run: its large payload, if it has one,
+    /// and its idempotency key.
     fn free(&self, w: &Words) {
-        if let Body::Outline(key) = cell::read(w).body {
-            let _ = self.payloads.take(key);
+        let h = cell::read(w);
+        if let Body::Outline(slot) = h.body {
+            if let Some(Kept { key: Some(key), .. }) = self.payloads.take(slot) {
+                self.dedupe.release(&key, h.id);
+            }
+        }
+    }
+
+    /// Claims an idempotency key for job `id`; nothing without one.
+    fn claim(&self, key: Option<&Arc<[u8]>>, id: JobId) -> Result<(), SubmitError> {
+        match key {
+            None => Ok(()),
+            Some(k) => self
+                .dedupe
+                .claim(k, id, || self.now_tick())
+                .map_err(|existing| SubmitError::Duplicate { existing }),
         }
     }
 
     pub(crate) fn completed(&self, job: &Job) {
         if job.attempt() > 1 {
             lock(&self.history).remove(&job.id());
+        }
+        if let Some(key) = job.key_arc() {
+            self.dedupe.complete(key, job.id(), self.now_tick());
         }
     }
 
@@ -310,6 +397,7 @@ impl Shared {
                 job.attempt() + 1,
                 payload,
                 job.extra(),
+                job.key_arc().cloned(),
             );
             cell::set_lane(&mut words, job.lane_index());
             // The attempt is recorded before the retry is filed: with a short
@@ -342,6 +430,11 @@ impl Shared {
         final_reason: String,
         payload: Box<[u8]>,
     ) {
+        // It did not complete: the same work may be submitted again, and a
+        // replay claims the key anew.
+        if let Some(key) = job.key_arc() {
+            self.dedupe.release(key, job.id());
+        }
         let info = DeadJob {
             id: job.id(),
             name: job.name().to_string(),
@@ -353,6 +446,7 @@ impl Shared {
             handler: job.handler(),
             lane: job.lane_index(),
             payload,
+            key: job.key_arc().cloned(),
         });
     }
 
@@ -362,7 +456,11 @@ impl Shared {
     pub(crate) fn abandoned(&self, job: &mut Job, reason: &str, then: Disposition) {
         let mut attempts = lock(&self.history).remove(&job.id()).unwrap_or_default();
         if then == Disposition::Drop {
-            // The caller keeps its own copy and handles the job itself.
+            // The caller keeps its own copy and handles the job itself; the
+            // key is free for its next dispatch.
+            if let Some(key) = job.key_arc() {
+                self.dedupe.release(key, job.id());
+            }
             drop(job.take_payload());
             return;
         }
@@ -379,7 +477,11 @@ impl Shared {
     /// Takes a job's payload back out of its words (and the slab).
     fn payload_of(&self, w: &Words) -> Box<[u8]> {
         match cell::read(w).body {
-            Body::Outline(key) => self.payloads.take(key).map(|k| k.0).unwrap_or_default(),
+            Body::Outline(slot) => self
+                .payloads
+                .take(slot)
+                .map(|k| k.bytes)
+                .unwrap_or_default(),
             Body::Inline(len) => {
                 let mut out = [0u8; INLINE];
                 let n = cell::copy_inline(w, len, &mut out);
@@ -397,11 +499,20 @@ impl Shared {
         attempt: u32,
         payload: Box<[u8]>,
         extra: Extra,
+        key: Option<Arc<[u8]>>,
     ) -> Words {
-        match cell::pack(id, handler, attempt, &payload, extra) {
-            Some(w) => w,
-            None => cell::outline(id, handler, attempt, self.payloads.put(payload, extra)),
+        // A job with a key always goes out of line: its key rides with it.
+        if key.is_none() {
+            if let Some(w) = cell::pack(id, handler, attempt, &payload, extra) {
+                return w;
+            }
         }
+        let kept = Kept {
+            bytes: payload,
+            extra,
+            key,
+        };
+        cell::outline(id, handler, attempt, self.payloads.put(kept))
     }
 
     /// The timer thread's body. Returns the jobs it still holds when the
@@ -537,7 +648,14 @@ impl Shared {
             return None;
         }
         let id = self.ids.next();
-        Some(self.encode(id, t.handler, 1, t.payload.as_ref().into(), Extra::NONE))
+        Some(self.encode(
+            id,
+            t.handler,
+            1,
+            t.payload.as_ref().into(),
+            Extra::NONE,
+            None,
+        ))
     }
 
     /// Moves the due cron ticks into `out`, and returns the tick at which
@@ -624,7 +742,9 @@ impl Shared {
             .saturating_add(micros_up(delay))
             .saturating_add(1);
         let id = self.ids.next();
-        let mut words = self.encode(id, handler, 1, payload.into(), opts.extra(due));
+        self.claim(opts.key.as_ref(), id)?;
+        let extra = opts.extra(due);
+        let mut words = self.encode(id, handler, 1, payload.into(), extra, opts.key);
         cell::set_lane(&mut words, opts.lane);
         if self.file_delayed(&timer::entry(due, not_before, &words), wait) {
             return Ok(id);
@@ -679,7 +799,7 @@ impl Shared {
 }
 
 /// Options for one submit, set through [`JobBuilder`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Opts {
     /// How long after it is due the job should be done by.
     pub(crate) deadline: Option<Duration>,
@@ -687,6 +807,8 @@ pub(crate) struct Opts {
     pub(crate) max_attempts: u32,
     /// The lane's index; 0 is `"default"`.
     pub(crate) lane: u8,
+    /// The idempotency key, checked for length when it was set.
+    pub(crate) key: Option<Arc<[u8]>>,
 }
 
 impl Opts {
@@ -695,10 +817,11 @@ impl Opts {
         deadline: None,
         max_attempts: 0,
         lane: 0,
+        key: None,
     };
 
     /// What the job carries, for a job due at tick `due`.
-    fn extra(self, due: u64) -> Extra {
+    fn extra(&self, due: u64) -> Extra {
         Extra {
             // Never 0, which means "none".
             deadline: self
@@ -919,6 +1042,7 @@ impl Pool {
             lanes: Lanes::new(lanes, b.lane_capacity),
             wake: Wake::new(cap),
             payloads: Payloads::new(),
+            dedupe: Dedupe::new(micros_up(b.dedupe_window), b.dedupe_capacity),
             dead: DeadLetters::new(DLQ_LIMIT),
             timer: Timer::new(b.delayed_capacity),
             schedules: Mutex::new(Schedules::new(schedule::LIMIT)),

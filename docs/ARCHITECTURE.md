@@ -134,6 +134,7 @@ Every step is bounded. A token mismatch at `complete`, `retry`, or `dead_letter`
 - Backoff: `min(cap, base * 2^attempt)` with full jitter (a uniform draw in `[0, that]`).
 - Retry budget per handler: a token bucket refilled by successful attempts; a retry spends a token; with none left, the job waits in its lane's retry set instead of running *(pending I-22)*.
 - Circuit breaker per handler: closed, open after the failure threshold in the window, half-open after the cool-off with one probe job.
+- Idempotency keys (D-048): 16 shards, each a mutex over a map from key to (job, completion tick) and a queue of completed keys, oldest first; the shard comes from the pool's randomly keyed SipHash of the key. A key is claimed before the job reaches a lane or the timer, marked done when the job completes, and released when it will not complete. Completed keys are swept as others complete, at the window or past the capacity; keys in flight are never swept. Only keyed submits and keyed jobs' ends take a shard's lock.
 - Leases: each attempt gets a 64-bit fencing token from a per-store counter. `extend_lease` renews it. The controller expires leases of stuck jobs.
 
 ## 8. The store and the durable log
