@@ -30,9 +30,36 @@ const MAX_ABS_TIME: i64 = 1 << 60;
 /// expression that parses fires within it.
 const CYCLE: i64 = 400 * 366 * 86_400;
 
-/// A parsed cron expression.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Cron {
+/// A parsed cron expression, for computing fire times outside a pool.
+///
+/// [`Pool::cron`](crate::Pool::cron) parses its expression the same way;
+/// `Cron` gives the parser and the next-fire search to callers that keep
+/// their own schedules (a store that plans ticks, a UI that shows the next
+/// run). The grammar is the one [`Pool::cron`](crate::Pool::cron)
+/// documents: five fields, or six with seconds first, at most 256 bytes of
+/// ASCII, evaluated in UTC.
+///
+/// The input is treated as untrusted: anything over 256 bytes or not ASCII
+/// is refused before any work, every loop is bounded, and no input panics.
+/// An expression that can never fire (the 30th of February) is refused by
+/// [`parse`](Cron::parse), so a `Cron` always has a next fire time inside
+/// the range [`next_after`](Cron::next_after) covers.
+///
+/// ```
+/// use task_io::Cron;
+///
+/// // Every 15 minutes during the 09:00 hour, Monday to Friday.
+/// let cron = Cron::parse("*/15 9 * * mon-fri")?;
+/// // 2026-12-07 (a Monday) 09:05:00 UTC.
+/// let after = 1_796_634_300;
+/// assert_eq!(cron.next_after(after), Some(after + 600)); // 09:15:00
+///
+/// let same: Cron = "*/15 9 * * MON-FRI".parse()?;
+/// assert_eq!(same, cron);
+/// # Ok::<(), task_io::CronError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cron {
     seconds: u64, // bits 0..=59
     minutes: u64, // bits 0..=59
     hours: u32,   // bits 0..=23
@@ -41,6 +68,15 @@ pub(crate) struct Cron {
     dow: u8,      // bits 0..=6, Sunday = 0
     dom_star: bool,
     dow_star: bool,
+}
+
+impl std::str::FromStr for Cron {
+    type Err = CronError;
+
+    /// Same as [`Cron::parse`].
+    fn from_str(expr: &str) -> Result<Cron, CronError> {
+        Cron::parse(expr)
+    }
 }
 
 const MONTHS: [&str; 12] = [
@@ -172,9 +208,18 @@ impl Cron {
     ///
     /// # Errors
     ///
-    /// [`CronError::Parse`] with the byte offset of the problem, or
-    /// [`CronError::NeverFires`].
-    pub(crate) fn parse(expr: &str) -> Result<Cron, CronError> {
+    /// [`CronError::Parse`] with the byte offset of the problem and what
+    /// was expected there, or [`CronError::NeverFires`] for an expression
+    /// that matches no date.
+    ///
+    /// ```
+    /// use task_io::{Cron, CronError};
+    ///
+    /// assert!(Cron::parse("@daily").is_ok());
+    /// assert!(matches!(Cron::parse("61 * * * *"), Err(CronError::Parse { at: 0, .. })));
+    /// assert!(matches!(Cron::parse("0 0 30 2 *"), Err(CronError::NeverFires)));
+    /// ```
+    pub fn parse(expr: &str) -> Result<Cron, CronError> {
         if expr.len() > MAX_LEN {
             return Err(bad(MAX_LEN, "longer than 256 bytes"));
         }
@@ -289,10 +334,26 @@ impl Cron {
             && self.seconds & (1 << s) != 0
     }
 
-    /// The first matching second strictly after `after` (Unix seconds,
-    /// UTC). `None` past `MAX_ABS_TIME` either way; otherwise always
-    /// `Some`, since `parse` refuses an expression that never fires.
-    pub(crate) fn next_after(&self, after: i64) -> Option<i64> {
+    /// The first matching second strictly after `after`, both in Unix
+    /// seconds, UTC.
+    ///
+    /// `None` only when `after` is more than 2^60 seconds (about 36 billion
+    /// years) from 1970 either way; otherwise always `Some`, since
+    /// [`parse`](Cron::parse) refuses an expression that never fires. The
+    /// search jumps field by field, so it takes at most a few hundred steps
+    /// even for the rarest expression (a leap day that falls on a given
+    /// weekday), and it never allocates.
+    ///
+    /// ```
+    /// use task_io::Cron;
+    ///
+    /// let new_year = Cron::parse("@yearly")?;
+    /// // 2026-12-07 09:05:00 UTC to 2027-01-01 00:00:00 UTC.
+    /// assert_eq!(new_year.next_after(1_796_634_300), Some(1_798_761_600));
+    /// assert_eq!(new_year.next_after(i64::MAX), None);
+    /// # Ok::<(), task_io::CronError>(())
+    /// ```
+    pub fn next_after(&self, after: i64) -> Option<i64> {
         if !(-MAX_ABS_TIME..=MAX_ABS_TIME).contains(&after) {
             return None;
         }
