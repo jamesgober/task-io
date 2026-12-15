@@ -10,12 +10,11 @@ use task_io::{CronError, Fail, Job, JobId, Pool, RetryPolicy, ShutdownError, Sub
 
 /// Waits until `f` holds, for at most 10 s.
 fn eventually(what: &str, f: impl Fn() -> bool) {
+    // Miri runs threads many times slower; the bound only catches a hang.
+    let limit = Duration::from_secs(if cfg!(miri) { 300 } else { 10 });
     let start = Instant::now();
     while !f() {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "timed out: {what}"
-        );
+        assert!(start.elapsed() < limit, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -1697,22 +1696,39 @@ fn past_its_capacity_the_pool_forgets_the_oldest_completed_keys() {
         Ok(())
     })
     .unwrap();
-    let n = 400;
+    let (blocked, hold) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    {
+        let (b, h) = (blocked.clone(), hold.clone());
+        pool.register("hold", move |_: &Job| {
+            b.store(true, Ordering::SeqCst);
+            while h.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let n = if cfg!(miri) { 64 } else { 400 };
     for i in 0..n {
         pool.job("h", b"").key(format!("k{i}")).submit().unwrap();
     }
-    // One worker: once a job after them runs, every completion is recorded.
-    pool.submit("h", b"").unwrap();
-    eventually("all ran", || done.load(Ordering::SeqCst) == n + 1);
-    // The newest are still remembered (16 shards of 1: at least the last
-    // one in each shard); the oldest were forgotten and are accepted again.
-    assert!(pool.job("h", b"").key("k0").submit().is_ok());
-    let refused = (n - 50..n)
+    // One worker: once the job after them runs, every completion is
+    // recorded; it then holds the worker, so the jobs the checks below
+    // submit stay queued and complete nothing that would push keys out.
+    pool.submit("hold", b"").unwrap();
+    eventually("all ran", || blocked.load(Ordering::SeqCst));
+    assert_eq!(done.load(Ordering::SeqCst), n);
+    // 16 shards of 1: each remembers at most its newest completed key, so
+    // of all n keys at most 16 are refused, the newest of all among them,
+    // and the rest were forgotten and are accepted again.
+    let refused: Vec<usize> = (0..n)
         .filter(|i| pool.job("h", b"").key(format!("k{i}")).submit().is_err())
-        .count();
-    assert!(
-        (1..=16).contains(&refused),
-        "{refused} of the newest refused"
-    );
+        .collect();
+    assert!((1..=16).contains(&refused.len()), "{refused:?} refused");
+    assert!(refused.contains(&(n - 1)), "{refused:?} refused");
+    hold.store(false, Ordering::SeqCst);
     pool.shutdown(Duration::from_secs(5)).unwrap();
 }
