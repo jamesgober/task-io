@@ -27,7 +27,9 @@
 //! with weights ([`Builder::lane`]), a fixed worker count, delayed jobs,
 //! per-job deadlines and attempt limits ([`JobBuilder`]), cron schedules
 //! ([`Pool::cron`], and [`Cron`] for fire times outside a pool), retries
-//! with backoff, the dead-letter queue, and shutdown with a deadline. Tenant quotas, idempotency keys, leases,
+//! with backoff, the dead-letter queue, a view of running jobs with a way
+//! to give up on one ([`Pool::running`], [`Pool::abandon`]), and shutdown
+//! with a deadline. Tenant quotas, idempotency keys, leases,
 //! events, health, and the controller follow.
 
 #![doc(html_root_url = "https://docs.rs/task-io")]
@@ -44,11 +46,13 @@ pub mod store;
 mod time;
 
 pub use error::{
-    BuildError, CancelError, CronError, Error, LeaseError, RegisterError, ReplayError,
-    ShutdownError, StoreError, SubmitError,
+    AbandonError, BuildError, CancelError, CronError, Error, LeaseError, RegisterError,
+    ReplayError, ShutdownError, StoreError, SubmitError,
 };
 pub use job::{Fail, JobId, ParseJobIdError};
-pub use pool::{Builder, Dlq, Job, JobBuilder, Pool, ScheduleId, ShutdownReport};
+pub use pool::{
+    Builder, Disposition, Dlq, Job, JobBuilder, Pool, Running, ScheduleId, ShutdownReport, WorkerId,
+};
 pub use retry::RetryPolicy;
 pub use time::Cron;
 

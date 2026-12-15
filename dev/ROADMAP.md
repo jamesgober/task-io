@@ -51,7 +51,7 @@ Exit: W, D, R, and K benchmarks pass the gate on R1 and R2 (W-12, W-13, W-14 inc
 - [x] Error types (`Error`, `SubmitError`, `Fail`, ...), `#[non_exhaustive]`, tested per variant.
 - [x] Job, `JobId`, registry, payload with inline small payloads and the size limit.
 - [ ] `queue/`: lane rings, eventcount; loom models; property tests against a model.
-- [ ] Workers: placement by topology (`sys/` for Linux, Windows, macOS), batch dequeue, parking, health records (loom model of the read protocol).
+- [ ] Workers: placement by topology (`sys/` for Linux, Windows, macOS), batch dequeue, parking, health records (loom model of the read protocol) (Health records for the running job, with loom models of the read and abandon protocol, done in D-047; the controller's counters join them with the controller.)
 - [ ] Controller: signals (backlog, queue wait, rates, busy vs blocked from per-thread CPU time, slow-worker detection), scaling with hysteresis, cooldown, and rate cap, repair (slow, stuck, failing, dead), the zombie cap, events, idle parking, self-restart.
 - [ ] Lanes with weights, deficit round robin, aging, tenant quotas. (Weights and deficit round robin done, D-044; aging waits on I-19's measurement; tenant quotas come with the tenant field.)
 - [ ] `Pool`, `Builder`, `register`, `submit`, `try_submit`, `submit_after`, `submit_at`, `cron`, the job builder, `health`. (All but `health` done; `cron` and `unschedule` in D-043, whose ticks take their idempotency key with the dedupe window below.)

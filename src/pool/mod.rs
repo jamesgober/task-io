@@ -14,6 +14,7 @@ mod job;
 mod job_builder;
 mod lane;
 mod payload;
+mod record;
 mod registry;
 mod schedule;
 #[cfg(test)]
@@ -34,7 +35,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::error::{BuildError, CronError, Error, RegisterError, ShutdownError, SubmitError};
+use crate::error::{
+    AbandonError, BuildError, CronError, Error, RegisterError, ShutdownError, SubmitError,
+};
 use crate::job::{Fail, IdGen, JobId};
 use crate::queue::Wake;
 use crate::retry::RetryPolicy;
@@ -43,10 +46,11 @@ use cell::{Body, INLINE, Words};
 use dlq::{Dead, DeadLetters};
 use lane::Lanes;
 use payload::{Extra, Payloads};
+use record::{ABANDON_REASON_LIMIT, Abandon, Record};
 use registry::Registry;
 use schedule::{Schedules, Tick};
 use timer::{Held, Timer};
-use worker::{ON_POOL_THREAD, Record};
+use worker::ON_POOL_THREAD;
 
 /// Accepting and running jobs.
 pub(crate) const RUNNING: u8 = 0;
@@ -350,6 +354,26 @@ impl Shared {
             lane: job.lane_index(),
             payload,
         });
+    }
+
+    /// A job `Pool::abandon` gave up on, after its handler returned: its
+    /// result was dropped; it goes to the dead-letter queue with the reason
+    /// as its last attempt, or, for `Disposition::Drop`, nowhere.
+    pub(crate) fn abandoned(&self, job: &mut Job, reason: &str, then: Disposition) {
+        let mut attempts = lock(&self.history).remove(&job.id()).unwrap_or_default();
+        if then == Disposition::Drop {
+            // The caller keeps its own copy and handles the job itself.
+            drop(job.take_payload());
+            return;
+        }
+        let final_reason = format!("abandoned: {reason}");
+        attempts.push(Attempt {
+            attempt: job.attempt(),
+            at_ms: wall_ms(),
+            reason: final_reason.clone(),
+        });
+        let payload = job.take_payload();
+        self.dead_letter(job, attempts, final_reason, payload);
     }
 
     /// Takes a job's payload back out of its words (and the slab).
@@ -715,6 +739,18 @@ impl Blocked {
 }
 
 /// `d` in whole microseconds, rounded up.
+/// `s` cut to at most `limit` bytes, on a character boundary.
+fn cut(s: &str, limit: usize) -> &str {
+    if s.len() <= limit {
+        return s;
+    }
+    let mut end = limit;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub(crate) fn micros_up(d: Duration) -> u64 {
     let us = d.as_micros() + u128::from(d.subsec_nanos() % 1_000 != 0);
     u64::try_from(us).unwrap_or(u64::MAX)
@@ -764,6 +800,81 @@ pub struct ShutdownReport {
     pub returned: Vec<JobId>,
     /// Jobs still running at the deadline; their results are dropped.
     pub abandoned: Vec<JobId>,
+}
+
+/// A job a worker is running, as [`Pool::running`] saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Running {
+    /// The job's id.
+    pub id: JobId,
+    /// The name its handler was registered under.
+    pub handler: String,
+    /// Its lane.
+    pub lane: String,
+    /// Which attempt this is, from 1.
+    pub attempt: u32,
+    /// When it should be done by, if it was submitted with
+    /// [`JobBuilder::deadline`]; the same as [`Job::deadline`].
+    pub deadline: Option<Instant>,
+    /// True once [`Pool::abandon`] gave up on it: its handler has not
+    /// returned yet, and its result will be dropped when it does.
+    pub abandoned: bool,
+    /// The worker running it.
+    pub worker: WorkerId,
+}
+
+/// A worker of a pool: opaque, small, and stable for the worker's life.
+/// Compare it, hash it, print it; nothing else. Once the controller
+/// replaces workers, a replacement gets a new id, so counts kept per worker
+/// never mix a worker with the one that replaced it.
+///
+/// ```
+/// use std::collections::HashSet;
+/// use std::sync::{Arc, Barrier};
+/// use std::time::Duration;
+/// use task_io::{Job, Pool};
+///
+/// let pool = Pool::builder().workers(2..=2).build()?;
+/// let both = Arc::new(Barrier::new(3));
+/// let done = Arc::new(Barrier::new(3));
+/// let (b, d) = (both.clone(), done.clone());
+/// pool.register("hold", move |_: &Job| {
+///     b.wait();
+///     d.wait();
+///     Ok(())
+/// })?;
+/// pool.submit("hold", b"")?;
+/// pool.submit("hold", b"")?;
+/// both.wait(); // both jobs are running, one per worker
+/// let workers: HashSet<_> = pool.running().iter().map(|r| r.worker).collect();
+/// assert_eq!(workers.len(), 2);
+/// assert!(workers.iter().all(|w| w.to_string().starts_with('w')));
+/// done.wait();
+/// # pool.shutdown(Duration::from_secs(5))?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WorkerId(u64);
+
+impl std::fmt::Display for WorkerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "w{}", self.0)
+    }
+}
+
+/// What becomes of a job [`Pool::abandon_with`] gives up on, once its
+/// handler returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Disposition {
+    /// It goes to the dead-letter queue with the reason as its last
+    /// attempt, where it can be inspected and replayed. What
+    /// [`Pool::abandon`] does.
+    DeadLetter,
+    /// It is discarded: no dead-letter entry, no retry. For a caller that
+    /// keeps its own copy of the work and dispatches it again itself.
+    Drop,
 }
 
 impl Pool {
@@ -1116,6 +1227,203 @@ impl Pool {
         } else {
             Err(CronError::UnknownSchedule)
         }
+    }
+
+    /// The jobs the workers are running now, one entry per busy worker, in
+    /// worker order.
+    ///
+    /// A snapshot: a job may finish, and another start, as soon as it is
+    /// read. Reading costs nothing on the job path: each worker already
+    /// keeps a record of its job on its own cache line, and this reads
+    /// those records without a lock. It allocates the list. No start time
+    /// is kept, since that would read the clock on every job; a watchdog
+    /// compares [`Running::deadline`] with the time, or remembers when it
+    /// first saw an id.
+    ///
+    /// ```
+    /// use std::sync::mpsc;
+    /// use std::time::Duration;
+    /// use task_io::{Job, Pool};
+    ///
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// let (started, wait) = mpsc::channel();
+    /// let (release, gate) = mpsc::channel::<()>();
+    /// let gate = std::sync::Mutex::new(gate);
+    /// pool.register("report", move |_: &Job| {
+    ///     let _ = started.send(());
+    ///     let _ = gate.lock().map(|g| g.recv());
+    ///     Ok(())
+    /// })?;
+    /// let id = pool.job("report", b"").deadline(Duration::from_secs(60)).submit()?;
+    /// wait.recv()?;
+    ///
+    /// let running = pool.running();
+    /// assert_eq!(running.len(), 1);
+    /// assert_eq!(running[0].id, id);
+    /// assert_eq!(running[0].handler, "report");
+    /// assert_eq!(running[0].lane, "default");
+    /// assert!(running[0].deadline.is_some());
+    ///
+    /// release.send(())?;
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn running(&self) -> Vec<Running> {
+        self.shared
+            .workers
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, rec)| Some(self.describe(slot, rec.seen()?)))
+            .collect()
+    }
+
+    /// The running job with this id, if a worker is running it: what
+    /// [`running`](Pool::running) would list for it, found without building
+    /// the whole list. It allocates only the two names, and only when it
+    /// finds the job.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use task_io::{Job, Pool};
+    ///
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// pool.register("quick", |_: &Job| Ok(()))?;
+    /// let id = pool.submit("quick", b"")?;
+    /// # std::thread::sleep(Duration::from_millis(50));
+    /// // Long done by now: a watchdog reads `None` as "not running".
+    /// assert!(pool.running_job(id).is_none());
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn running_job(&self, id: JobId) -> Option<Running> {
+        self.shared
+            .workers
+            .iter()
+            .enumerate()
+            .find_map(|(slot, rec)| {
+                let seen = rec.seen()?;
+                (seen.id() == id).then(|| self.describe(slot, seen))
+            })
+    }
+
+    fn describe(&self, slot: usize, seen: record::Seen) -> Running {
+        let s = &self.shared;
+        let (handler, lane, attempt) = cell::word2(seen.words[2]);
+        Running {
+            id: seen.id(),
+            handler: s
+                .registry
+                .get(handler)
+                .map(|e| e.name.to_string())
+                .unwrap_or_default(),
+            lane: s.lanes.name(lane).to_string(),
+            attempt,
+            deadline: match seen.deadline {
+                0 => None,
+                d => s.epoch.checked_add(Duration::from_micros(d)),
+            },
+            abandoned: seen.abandoned,
+            worker: WorkerId(slot as u64),
+        }
+    }
+
+    /// Gives up on a running job. Its result is dropped when its handler
+    /// returns, and the job goes to the dead-letter queue with `reason` as
+    /// its last attempt (`"abandoned: {reason}"`, cut to 256 bytes), so it
+    /// is never retried and never counted as done, and can be replayed.
+    ///
+    /// The handler is not interrupted: a Rust thread cannot be stopped
+    /// safely, so it runs until it returns, and its worker serves no other
+    /// job until then. A handler that may never return belongs in an
+    /// isolated worker, which can be killed. Abandoning a job already
+    /// abandoned does nothing and keeps the first reason. A job still
+    /// running when [`shutdown`](Pool::shutdown)'s deadline passes is
+    /// listed in the report as abandoned instead.
+    ///
+    /// # Errors
+    ///
+    /// [`AbandonError::NotRunning`] when no worker is running `id`: it has
+    /// not started, has finished, or does not exist. To stop a job that has
+    /// not started, cancel it.
+    ///
+    /// ```
+    /// use std::sync::mpsc;
+    /// use std::time::Duration;
+    /// use task_io::{AbandonError, Job, Pool};
+    ///
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// let (started, wait) = mpsc::channel();
+    /// let (release, gate) = mpsc::channel::<()>();
+    /// let gate = std::sync::Mutex::new(gate);
+    /// pool.register("slow", move |_: &Job| {
+    ///     let _ = started.send(());
+    ///     let _ = gate.lock().map(|g| g.recv());
+    ///     Ok(())
+    /// })?;
+    /// let id = pool.submit("slow", b"")?;
+    /// wait.recv()?;
+    ///
+    /// pool.abandon(id, "took too long")?;
+    /// assert!(pool.running()[0].abandoned);
+    /// release.send(())?; // the handler returns; its Ok is dropped
+    /// # let report = pool.shutdown(Duration::from_secs(5))?;
+    /// # assert!(report.abandoned.is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn abandon(&self, id: JobId, reason: &str) -> Result<(), AbandonError> {
+        self.abandon_with(id, reason, Disposition::DeadLetter)
+    }
+
+    /// [`abandon`](Pool::abandon), choosing what becomes of the job when
+    /// its handler returns: [`Disposition::DeadLetter`] (what `abandon`
+    /// does) or [`Disposition::Drop`], which discards it, for a caller that
+    /// keeps its own copy and dispatches the work again itself. Abandoning
+    /// again keeps the first reason and disposition.
+    ///
+    /// # Errors
+    ///
+    /// [`AbandonError::NotRunning`], as for `abandon`.
+    ///
+    /// ```
+    /// use std::sync::mpsc;
+    /// use std::time::Duration;
+    /// use task_io::{Disposition, Job, Pool};
+    ///
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// let (started, wait) = mpsc::channel();
+    /// let (release, gate) = mpsc::channel::<()>();
+    /// let gate = std::sync::Mutex::new(gate);
+    /// pool.register("task", move |_: &Job| {
+    ///     let _ = started.send(());
+    ///     let _ = gate.lock().map(|g| g.recv());
+    ///     Ok(())
+    /// })?;
+    /// let id = pool.submit("task", b"")?;
+    /// wait.recv()?;
+    /// pool.abandon_with(id, "lease lapsed", Disposition::Drop)?;
+    /// release.send(())?;
+    /// while pool.running_job(id).is_some() {
+    ///     std::thread::yield_now();
+    /// }
+    /// # std::thread::sleep(Duration::from_millis(20));
+    /// assert_eq!(pool.dlq().len(), 0); // dropped, not dead-lettered
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn abandon_with(
+        &self,
+        id: JobId,
+        reason: &str,
+        then: Disposition,
+    ) -> Result<(), AbandonError> {
+        let reason = cut(reason, ABANDON_REASON_LIMIT);
+        for rec in self.shared.workers.iter() {
+            match rec.abandon(id, reason, then) {
+                Abandon::Done | Abandon::Already => return Ok(()),
+                Abandon::NotHere => {}
+            }
+        }
+        Err(AbandonError::NotRunning)
     }
 
     /// The dead-letter queue.
