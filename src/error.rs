@@ -346,6 +346,34 @@ impl std::error::Error for CancelError {
     }
 }
 
+/// Why [`Pool::abandon`](crate::Pool::abandon) did nothing.
+///
+/// ```
+/// use task_io::AbandonError;
+///
+/// assert!(AbandonError::NotRunning.to_string().contains("not running"));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AbandonError {
+    /// No worker is running a job with this id: it has not started yet,
+    /// has already finished, or never existed.
+    NotRunning,
+}
+
+impl fmt::Display for AbandonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AbandonError::NotRunning => write!(
+                f,
+                "the job is not running: it has not started, has finished, or does not exist"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AbandonError {}
+
 /// Why a job's lease could not be extended.
 ///
 /// ```
@@ -754,6 +782,7 @@ mod tests {
                 true,
             ),
             (Box::new(CancelError::UnknownJob), "no job", false),
+            (Box::new(AbandonError::NotRunning), "not running", false),
             (
                 Box::new(CancelError::Store(StoreError::Timeout)),
                 "store",

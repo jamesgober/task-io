@@ -95,15 +95,15 @@ jobs:
         # one at a time.
         include:
           - part: queues
-            args: "queue -- --test-threads=1 --skip queue::wake::loom_tests::spinning_three_workers_two_jobs"
+            args: "-- --test-threads=1 --skip queue::wake::loom_tests::spinning_three_workers_two_jobs queue:: pool::record::loom_tests"
           - part: three spinning workers
             args: "queue::wake::loom_tests::spinning_three_workers_two_jobs -- --exact"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Every interleaving of the lock-free queues and the wake protocol
-      # within loom's preemption bound (DIRECTIVES section 2). loom is a
+      # Every interleaving of the lock-free queues, the wake protocol, and
+      # the worker record within loom's preemption bound (DIRECTIVES section 2). loom is a
       # dev-dependency only under `cfg(loom)`, so no other build sees it.
       - name: loom
         run: cargo test --release --lib ${{ matrix.args }}

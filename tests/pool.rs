@@ -1088,3 +1088,344 @@ fn a_tick_waiting_for_its_lane_is_not_taken_again() {
         assert!(n <= 2, "{n} ticks ran in second {s}: {runs:?}");
     }
 }
+
+/// A pool of `workers` with a handler "gate" that reports each job's id as
+/// it starts, then blocks until a value arrives on its gate, and returns
+/// what the value says: `Ok` for `true`, a retryable failure for `false`.
+#[allow(clippy::type_complexity)]
+fn gated(
+    workers: usize,
+) -> (
+    Pool,
+    std::sync::mpsc::Receiver<JobId>,
+    std::sync::mpsc::Sender<bool>,
+    Arc<AtomicUsize>,
+) {
+    let pool = Pool::builder()
+        .workers(workers..=workers)
+        .retries(fast_retries(5))
+        .build()
+        .unwrap();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (gate, gate_rx) = std::sync::mpsc::channel::<bool>();
+    let gate_rx = Mutex::new(gate_rx);
+    let started_tx = Mutex::new(started_tx);
+    let applied = Arc::new(AtomicUsize::new(0));
+    let a = applied.clone();
+    pool.register("gate", move |job: &Job| {
+        let _ = started_tx.lock().unwrap().send(job.id());
+        let ok = gate_rx.lock().unwrap().recv().unwrap_or(true);
+        a.fetch_add(1, Ordering::Relaxed);
+        if ok {
+            Ok(())
+        } else {
+            Err(Fail::retry("asked to fail"))
+        }
+    })
+    .unwrap();
+    (pool, started, gate, applied)
+}
+
+#[test]
+fn an_abandoned_job_is_dead_lettered_once_never_retried_and_its_worker_goes_on() {
+    let (pool, started, gate, _) = gated(1);
+    let id = pool.submit("gate", b"payload kept").unwrap();
+    assert_eq!(started.recv().unwrap(), id);
+    pool.abandon(id, "took too long").unwrap();
+    // A second call keeps the first reason.
+    pool.abandon(id, "second reason").unwrap();
+    let running = pool.running();
+    assert_eq!(running.len(), 1);
+    assert!(running[0].abandoned);
+    // The handler fails after being abandoned: no retry may follow.
+    gate.send(false).unwrap();
+    eventually("the abandoned job is dead-lettered", || {
+        pool.dlq().len() == 1
+    });
+    let dead = pool.dlq().list(None, 10);
+    assert_eq!(dead[0].id, id);
+    assert_eq!(dead[0].final_reason, "abandoned: took too long");
+    assert_eq!(dead[0].attempts.len(), 1);
+    // The worker serves the next job.
+    let next = pool.submit("gate", b"").unwrap();
+    assert_eq!(started.recv().unwrap(), next);
+    gate.send(true).unwrap();
+    eventually("the next job finishes", || pool.running().is_empty());
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(pool.dlq().len(), 1, "the abandoned job was retried");
+    // Its payload went to the DLQ with it: a replay runs it again.
+    let again = pool.dlq().replay(id).unwrap();
+    assert_eq!(started.recv().unwrap(), again);
+    gate.send(true).unwrap();
+    let report = pool.shutdown(Duration::from_secs(5)).unwrap();
+    assert!(report.abandoned.is_empty());
+}
+
+#[test]
+fn abandon_refuses_a_job_that_is_not_running() {
+    let (pool, started, gate, _) = gated(1);
+    let first = pool.submit("gate", b"").unwrap();
+    let queued = pool.submit("gate", b"").unwrap();
+    assert_eq!(started.recv().unwrap(), first);
+    let unknown: JobId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+    assert_eq!(
+        pool.abandon(unknown, "x"),
+        Err(task_io::AbandonError::NotRunning)
+    );
+    assert_eq!(
+        pool.abandon(queued, "x"),
+        Err(task_io::AbandonError::NotRunning)
+    );
+    gate.send(true).unwrap();
+    assert_eq!(started.recv().unwrap(), queued);
+    eventually("the first job is no longer running", || {
+        pool.running().iter().all(|r| r.id != first)
+    });
+    assert_eq!(
+        pool.abandon(first, "x"),
+        Err(task_io::AbandonError::NotRunning)
+    );
+    gate.send(true).unwrap();
+    assert_eq!(pool.dlq().len(), 0);
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn running_lists_each_busy_workers_job_with_its_lane_attempt_and_deadline() {
+    let pool = Pool::builder()
+        .workers(2..=2)
+        .lane("bulk", 1)
+        .retries(fast_retries(3))
+        .build()
+        .unwrap();
+    let (tx, started) = std::sync::mpsc::channel();
+    let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
+    let (tx, gate_rx) = (Mutex::new(tx), Mutex::new(gate_rx));
+    pool.register("h", move |job: &Job| {
+        let _ = tx.lock().unwrap().send((job.id(), job.attempt()));
+        let _ = gate_rx.lock().unwrap().recv();
+        if job.attempt() == 1 && job.lane() == "bulk" {
+            return Err(Fail::retry("again"));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(pool.running().is_empty());
+    let a = pool
+        .job("h", b"")
+        .lane("bulk")
+        .deadline(Duration::from_secs(60))
+        .submit()
+        .unwrap();
+    let b = pool.submit("h", b"").unwrap();
+    let mut ids = vec![started.recv().unwrap().0, started.recv().unwrap().0];
+    ids.sort();
+    let mut running = pool.running();
+    running.sort_by_key(|r| r.id);
+    assert_eq!(running.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
+    let ra = running.iter().find(|r| r.id == a).unwrap();
+    let rb = running.iter().find(|r| r.id == b).unwrap();
+    assert_eq!(
+        (ra.handler.as_str(), ra.lane.as_str(), ra.attempt),
+        ("h", "bulk", 1)
+    );
+    assert!(ra.deadline.is_some_and(|d| d > Instant::now()));
+    assert_eq!(
+        (rb.lane.as_str(), rb.attempt, rb.deadline),
+        ("default", 1, None)
+    );
+    // "a" fails once; its retry shows attempt 2.
+    gate.send(()).unwrap();
+    gate.send(()).unwrap();
+    let (id, attempt) = started.recv().unwrap();
+    assert_eq!((id, attempt), (a, 2));
+    eventually("the retry shows as running", || {
+        pool.running().iter().any(|r| r.id == a && r.attempt == 2)
+    });
+    gate.send(()).unwrap();
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_job_abandoned_and_still_running_at_shutdown_is_reported_not_dead_lettered() {
+    let (pool, started, gate, _) = gated(1);
+    let id = pool.submit("gate", b"").unwrap();
+    assert_eq!(started.recv().unwrap(), id);
+    pool.abandon(id, "stuck").unwrap();
+    let report = pool.shutdown(Duration::from_millis(50)).unwrap();
+    assert_eq!(report.abandoned, vec![id]);
+    // Let the handler return now; its job was already reported.
+    gate.send(true).unwrap();
+}
+
+#[test]
+fn every_job_is_applied_or_dead_lettered_exactly_once_while_others_are_abandoned() {
+    // Workers run short jobs while another thread keeps reading `running`
+    // and abandoning what it sees: no job may be lost, applied twice, or
+    // both applied and dead-lettered.
+    let jobs: u64 = if cfg!(miri) { 30 } else { 5_000 };
+    let pool = Arc::new(
+        Pool::builder()
+            .workers(4..=4)
+            .lane_capacity(256)
+            .retries(fast_retries(1))
+            .build()
+            .unwrap(),
+    );
+    let applied: Arc<Mutex<HashMap<JobId, u32>>> = Arc::default();
+    {
+        let applied = applied.clone();
+        pool.register("short", move |job: &Job| {
+            std::thread::yield_now();
+            *applied.lock().unwrap().entry(job.id()).or_default() += 1;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let tried = Arc::new(AtomicUsize::new(0));
+    let watcher = {
+        let (pool, stop, tried) = (pool.clone(), stop.clone(), tried.clone());
+        std::thread::spawn(move || {
+            // `abandon` is `Ok` again for a job already abandoned, so a set.
+            let mut abandoned = std::collections::HashSet::new();
+            while !stop.load(Ordering::Relaxed) {
+                for r in pool.running() {
+                    tried.fetch_add(1, Ordering::Relaxed);
+                    if pool.abandon(r.id, "watchdog").is_ok() {
+                        abandoned.insert(r.id);
+                    }
+                }
+                std::thread::yield_now();
+            }
+            abandoned
+        })
+    };
+    let mut ids = Vec::new();
+    for _ in 0..jobs {
+        ids.push(pool.submit("short", b"").unwrap());
+    }
+    // Every handler has run (an abandoned one too: it is not interrupted).
+    eventually("every handler runs", || {
+        applied.lock().unwrap().len() == jobs as usize
+    });
+    stop.store(true, Ordering::Relaxed);
+    let abandoned = watcher.join().unwrap();
+    // A worker files its abandoned job just after the handler returns.
+    eventually("every abandoned job is dead-lettered", || {
+        pool.dlq().len() >= abandoned.len()
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    let dead: std::collections::HashSet<JobId> = pool
+        .dlq()
+        .list(None, usize::MAX)
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    let applied = applied.lock().unwrap();
+    // A handler runs once per job; an abandoned one still ran, but its
+    // result was dropped and it went to the DLQ instead.
+    for id in &ids {
+        assert_eq!(
+            applied.get(id).copied().unwrap_or(0),
+            1,
+            "job {id} ran {:?} times",
+            applied.get(id)
+        );
+    }
+    assert_eq!(
+        dead.len(),
+        abandoned.len(),
+        "abandoned jobs and DLQ entries differ"
+    );
+    for id in &abandoned {
+        assert!(dead.contains(id), "abandoned job {id} is not in the DLQ");
+    }
+    assert!(tried.load(Ordering::Relaxed) > 0 || cfg!(miri));
+    drop(applied);
+    if let Ok(pool) = Arc::try_unwrap(pool) {
+        pool.shutdown(Duration::from_secs(5)).unwrap();
+    }
+}
+
+#[test]
+fn a_dropped_abandoned_job_leaves_no_dead_letter_and_is_never_retried() {
+    let (pool, started, gate, applied) = gated(1);
+    let id = pool.submit("gate", b"").unwrap();
+    assert_eq!(started.recv().unwrap(), id);
+    pool.abandon_with(id, "lease lapsed", task_io::Disposition::Drop)
+        .unwrap();
+    // The first disposition stands.
+    pool.abandon(id, "again").unwrap();
+    gate.send(false).unwrap();
+    eventually("the handler returns", || {
+        applied.load(Ordering::Relaxed) == 1 && pool.running_job(id).is_none()
+    });
+    let next = pool.submit("gate", b"").unwrap();
+    assert_eq!(started.recv().unwrap(), next, "the dropped job was retried");
+    assert_eq!(pool.dlq().len(), 0, "a dropped job was dead-lettered");
+    gate.send(true).unwrap();
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn running_job_finds_one_job_and_names_its_worker() {
+    let (pool, started, gate, _) = gated(2);
+    let a = pool.submit("gate", b"").unwrap();
+    let b = pool.submit("gate", b"").unwrap();
+    let mut first = [started.recv().unwrap(), started.recv().unwrap()];
+    first.sort();
+    let mut ids = [a, b];
+    ids.sort();
+    assert_eq!(first, ids);
+    let ra = pool.running_job(a).unwrap();
+    let rb = pool.running_job(b).unwrap();
+    assert_eq!((ra.id, rb.id), (a, b));
+    assert_ne!(ra.worker, rb.worker);
+    let unknown: JobId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+    assert!(pool.running_job(unknown).is_none());
+    gate.send(true).unwrap();
+    gate.send(true).unwrap();
+    eventually("both finish", || {
+        pool.running_job(a).is_none() && pool.running_job(b).is_none()
+    });
+    pool.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_handler_sees_it_was_abandoned_and_can_stop_early() {
+    let pool = Pool::builder().workers(1..=1).build().unwrap();
+    let (tx, started) = std::sync::mpsc::channel();
+    let tx = Mutex::new(tx);
+    let saw = Arc::new(AtomicBool::new(false));
+    let s = saw.clone();
+    pool.register("long", move |job: &Job| {
+        assert!(!job.is_abandoned());
+        let _ = tx.lock().unwrap().send(job.id());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if job.is_abandoned() {
+                s.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let id = pool.submit("long", b"").unwrap();
+    assert_eq!(started.recv().unwrap(), id);
+    pool.abandon(id, "stop").unwrap();
+    eventually("the handler stops early", || saw.load(Ordering::SeqCst));
+    eventually("the job is dead-lettered", || pool.dlq().len() == 1);
+    // The worker's next job starts with a clean slate.
+    let next = pool.submit("long", b"").unwrap();
+    assert_eq!(started.recv().unwrap(), next);
+    saw.store(false, Ordering::SeqCst);
+    // At shutdown's deadline the handler sees it too.
+    let report = pool.shutdown(Duration::from_millis(30)).unwrap();
+    assert_eq!(report.abandoned, vec![next]);
+    eventually("the fenced handler stops early", || {
+        saw.load(Ordering::SeqCst)
+    });
+}

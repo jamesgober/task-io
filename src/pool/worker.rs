@@ -6,13 +6,14 @@
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::job::{Fail, JobId};
-use crate::pool::cell::{self, Words};
+use crate::job::Fail;
+use crate::pool::cell::Words;
 use crate::pool::lane::Picker;
-use crate::pool::{Job, STOPPING, Shared};
+use crate::pool::record::{ABANDONED, Record};
+use crate::pool::{Disposition, Job, STOPPING, Shared};
 use crate::queue::Waiter;
 
 /// A worker spins before parking only while its average wait for work is
@@ -22,70 +23,6 @@ const SPIN_CAP: Duration = Duration::from_micros(200);
 thread_local! {
     /// True on the pool's own threads: `shutdown` refuses to run there.
     pub(crate) static ON_POOL_THREAD: Cell<bool> = const { Cell::new(false) };
-}
-
-const IDLE: u8 = 0;
-const BUSY: u8 = 1;
-const FENCED: u8 = 2;
-
-/// One worker's record: written by the worker, read by shutdown (and later
-/// the controller), on its own cache lines.
-#[repr(align(128))]
-pub(crate) struct Record {
-    state: AtomicU8,
-    id: [AtomicU64; 2],
-    /// Jobs this worker finished (run to a result that was applied).
-    pub(crate) done: AtomicU64,
-    /// Set while a handler on this worker is inside `Job::submit`.
-    pub(crate) submitting: AtomicBool,
-    /// Set when the worker's thread has left its loop.
-    pub(crate) exited: AtomicBool,
-}
-
-impl Record {
-    pub(crate) fn new() -> Self {
-        Record {
-            state: AtomicU8::new(IDLE),
-            id: [AtomicU64::new(0), AtomicU64::new(0)],
-            done: AtomicU64::new(0),
-            submitting: AtomicBool::new(false),
-            exited: AtomicBool::new(false),
-        }
-    }
-
-    /// Claims the worker for a job; false once shutdown has fenced it.
-    fn start(&self, id: JobId) -> bool {
-        let b = id.to_bytes();
-        let mut hi = [0u8; 8];
-        let mut lo = [0u8; 8];
-        hi.copy_from_slice(&b[..8]);
-        lo.copy_from_slice(&b[8..]);
-        self.id[0].store(u64::from_be_bytes(hi), Ordering::Relaxed);
-        self.id[1].store(u64::from_be_bytes(lo), Ordering::Relaxed);
-        self.state
-            .compare_exchange(IDLE, BUSY, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-    }
-
-    /// Ends a job; false if shutdown fenced it while it ran (its result is
-    /// then dropped).
-    fn finish(&self) -> bool {
-        self.state
-            .compare_exchange(BUSY, IDLE, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-    }
-
-    /// Shutdown's deadline: no job may start here again. Returns the id of
-    /// the job it was running, if any (that job is abandoned).
-    pub(crate) fn fence(&self) -> Option<JobId> {
-        if self.state.swap(FENCED, Ordering::AcqRel) != BUSY {
-            return None;
-        }
-        let mut b = [0u8; 16];
-        b[..8].copy_from_slice(&self.id[0].load(Ordering::Relaxed).to_be_bytes());
-        b[8..].copy_from_slice(&self.id[1].load(Ordering::Relaxed).to_be_bytes());
-        Some(JobId::from_bytes(b))
-    }
 }
 
 /// A small, fast random stream for retry jitter (not for anything that
@@ -111,7 +48,10 @@ pub(crate) fn run(shared: Arc<Shared>, slot: usize) {
     };
     if let Some(mut me) = Waiter::new(&shared.wake, slot) {
         let mut job = Job::new(shared.clone(), slot);
-        let mut rng = Rng(crate::job::random_u64());
+        let mut local = Local {
+            rng: Rng(crate::job::random_u64()),
+            started: 0,
+        };
         let mut avg_wait = Duration::ZERO;
         let lanes = &shared.lanes;
         let mut picker = Picker::new(slot, lanes);
@@ -122,7 +62,7 @@ pub(crate) fn run(shared: Arc<Shared>, slot: usize) {
             }
             if let Some(w) = picker.pick(lanes) {
                 me.took(has_work);
-                if !execute(&shared, rec, &mut job, &mut rng, &w) {
+                if !execute(&shared, rec, &mut job, &mut local, &w) {
                     break;
                 }
                 continue;
@@ -136,7 +76,7 @@ pub(crate) fn run(shared: Arc<Shared>, slot: usize) {
                     if let Some(w) = picker.pick(lanes) {
                         me.took(has_work);
                         avg_wait = average(avg_wait, idle_since.elapsed());
-                        if !execute(&shared, rec, &mut job, &mut rng, &w) {
+                        if !execute(&shared, rec, &mut job, &mut local, &w) {
                             break 'jobs;
                         }
                         continue 'jobs;
@@ -148,7 +88,7 @@ pub(crate) fn run(shared: Arc<Shared>, slot: usize) {
             match me.idle(|| picker.pick(lanes), has_work, stopping) {
                 Some(w) => {
                     avg_wait = average(avg_wait, idle_since.elapsed());
-                    if !execute(&shared, rec, &mut job, &mut rng, &w) {
+                    if !execute(&shared, rec, &mut job, &mut local, &w) {
                         break;
                     }
                 }
@@ -171,10 +111,17 @@ fn average(avg: Duration, sample: Duration) -> Duration {
     avg - avg / 8 + sample / 8
 }
 
+/// What a worker keeps for itself between jobs.
+struct Local {
+    rng: Rng,
+    /// Jobs this worker has started: the count in its record's state word.
+    started: u64,
+}
+
 /// Runs one job. Returns false when the worker must stop (shutdown fenced
 /// it).
-fn execute(shared: &Shared, rec: &Record, job: &mut Job, rng: &mut Rng, w: &Words) -> bool {
-    if !rec.start(cell::read(w).id) {
+fn execute(shared: &Shared, rec: &Record, job: &mut Job, local: &mut Local, w: &Words) -> bool {
+    if !rec.start(w, &mut local.started) {
         // Fenced between the pop and the start: hand the job, untouched, to
         // shutdown's report instead of running it.
         shared.hand_back(*w);
@@ -183,8 +130,9 @@ fn execute(shared: &Shared, rec: &Record, job: &mut Job, rng: &mut Rng, w: &Word
     if !job.load(w) {
         // A large payload that is not in the slab: the words were not made
         // by this pool. Nothing to run.
-        return rec.finish();
+        return settle(rec, local.started).is_some();
     }
+    rec.set_deadline(job.extra().deadline, local.started);
     let result = match shared.registry.get(job.handler()) {
         Some(entry) => match catch_unwind(AssertUnwindSafe(|| (entry.run)(job))) {
             Ok(r) => r,
@@ -195,17 +143,36 @@ fn execute(shared: &Shared, rec: &Record, job: &mut Job, rng: &mut Rng, w: &Word
         },
         None => Err(Fail::permanent("no handler is registered at this index")),
     };
-    if !rec.finish() {
+    match settle(rec, local.started) {
         // Shutdown's deadline passed while the handler ran: the job was
         // reported as abandoned, so its result is dropped.
-        return false;
+        None => return false,
+        Some(Some((reason, then))) => {
+            // `Pool::abandon` gave up on it while it ran: its result is
+            // dropped, and the job is dead-lettered with the reason or
+            // discarded, as the caller chose.
+            shared.abandoned(job, &reason, then);
+            return true;
+        }
+        Some(None) => {}
     }
     match result {
         Ok(()) => shared.completed(job),
-        Err(fail) => shared.failed(job, &fail, rng.next()),
+        Err(fail) => shared.failed(job, &fail, local.rng.next()),
     }
     rec.done.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// Ends the job running on `rec`: `Some(None)` to apply its result,
+/// `Some(Some(..))` with the reason and disposition if it was abandoned (the
+/// worker goes on), `None` if shutdown fenced the worker (it exits).
+fn settle(rec: &Record, started: u64) -> Option<Option<(String, Disposition)>> {
+    match rec.finish(started) {
+        Ok(()) => Some(None),
+        Err(ABANDONED) => rec.resume(started).map(Some),
+        Err(_) => None,
+    }
 }
 
 fn panic_message(p: &(dyn std::any::Any + Send)) -> &str {
