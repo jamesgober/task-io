@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::error::SubmitError;
 use crate::job::JobId;
-use crate::pool::{Opts, Pool};
+use crate::pool::{KEY_LIMIT, Opts, Pool};
 
 /// When the job becomes due.
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +52,8 @@ pub struct JobBuilder<'a> {
     opts: Opts,
     /// A lane name the pool does not have, reported by `submit`.
     unknown_lane: Option<String>,
+    /// The length of a key that was refused, reported by `send`.
+    bad_key: Option<usize>,
 }
 
 impl<'a> JobBuilder<'a> {
@@ -63,6 +65,7 @@ impl<'a> JobBuilder<'a> {
             when: When::Now,
             opts: Opts::NONE,
             unknown_lane: None,
+            bad_key: None,
         }
     }
 
@@ -192,13 +195,55 @@ impl<'a> JobBuilder<'a> {
         self
     }
 
+    /// Gives the job an idempotency key, 1 to 128 bytes: while a job with
+    /// the same key is in flight, or completed within the pool's dedupe
+    /// window ([`Builder::dedupe_window`](crate::Builder::dedupe_window)),
+    /// this one is refused with [`SubmitError::Duplicate`] naming that job.
+    /// A job that does not complete (dead-lettered, abandoned, refused, or
+    /// handed back at shutdown) frees its key. Hash a longer natural key
+    /// first. Keys are compared whole, so only the same key refuses a job.
+    ///
+    /// The key is checked when the job is sent; one out of range makes
+    /// `submit` return [`SubmitError::BadKey`]. A keyed job keeps its
+    /// payload out of its ring cell, with the key: one allocation and one
+    /// short lock more than a plain submit, plus the index's own lock.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// use task_io::{Job, Pool, SubmitError};
+    ///
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// pool.register("charge", |_: &Job| Ok(()))?;
+    /// let first = pool.job("charge", b"order 77").key("order-77").submit()?;
+    /// // The same order again, while the first is queued or after it ran.
+    /// match pool.job("charge", b"order 77").key("order-77").submit() {
+    ///     Err(SubmitError::Duplicate { existing }) => assert_eq!(existing, first),
+    ///     other => panic!("{other:?}"),
+    /// }
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn key(mut self, key: impl AsRef<[u8]>) -> Self {
+        let key = key.as_ref();
+        if key.is_empty() || key.len() > KEY_LIMIT {
+            self.bad_key = Some(key.len());
+            self.opts.key = None;
+        } else {
+            self.bad_key = None;
+            self.opts.key = Some(key.into());
+        }
+        self
+    }
+
     /// Submits the job. When its lane (or, for a delayed job, the timer) is
     /// full, waits for room up to the job's deadline, or 1 second without
     /// one.
     ///
     /// # Errors
     ///
-    /// [`SubmitError::UnknownLane`] for a lane the pool does not have; then
+    /// [`SubmitError::UnknownLane`] for a lane the pool does not have;
+    /// [`SubmitError::BadKey`] for a key out of range;
+    /// [`SubmitError::Duplicate`] when the key is taken; then
     /// as [`Pool::submit`] and [`Pool::submit_after`]:
     /// [`SubmitError::UnknownHandler`], [`SubmitError::TooLarge`],
     /// [`SubmitError::Full`], [`SubmitError::DelayedFull`], or
@@ -241,6 +286,12 @@ impl<'a> JobBuilder<'a> {
         if let Some(lane) = self.unknown_lane {
             return Err(SubmitError::UnknownLane { lane });
         }
+        if let Some(len) = self.bad_key {
+            return Err(SubmitError::BadKey {
+                len,
+                limit: KEY_LIMIT,
+            });
+        }
         let s = &self.pool.shared;
         match self.when {
             When::Now => s.submit_with(self.name, self.payload, wait, self.opts),
@@ -260,6 +311,8 @@ impl fmt::Debug for JobBuilder<'_> {
             .field("when", &self.when)
             .field("deadline", &self.opts.deadline)
             .field("max_attempts", &self.opts.max_attempts)
+            // The key is left out too; only whether there is one.
+            .field("keyed", &self.opts.key.is_some())
             .finish()
     }
 }

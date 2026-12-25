@@ -50,6 +50,8 @@ pub struct Job {
     big: Option<Box<[u8]>>,
     /// Options set through `Pool::job`, if any.
     extra: Extra,
+    /// Its idempotency key, if it was submitted with one.
+    key: Option<Arc<[u8]>>,
 }
 
 impl Job {
@@ -65,6 +67,7 @@ impl Job {
             len: 0,
             big: None,
             extra: Extra::NONE,
+            key: None,
         }
     }
 
@@ -80,16 +83,27 @@ impl Job {
         match h.body {
             Body::Inline(len) => {
                 self.big = None;
+                self.key = None;
                 self.extra = h.extra;
                 self.len = cell::copy_inline(w, len, &mut self.inline);
                 true
             }
             Body::Outline(key) => {
                 self.len = 0;
-                let kept = self.shared.payloads.take(key);
-                self.extra = kept.as_ref().map_or(Extra::NONE, |k| k.1);
-                self.big = kept.map(|k| k.0);
-                self.big.is_some()
+                match self.shared.payloads.take(key) {
+                    Some(kept) => {
+                        self.extra = kept.extra;
+                        self.key = kept.key;
+                        self.big = Some(kept.bytes);
+                        true
+                    }
+                    None => {
+                        self.extra = Extra::NONE;
+                        self.key = None;
+                        self.big = None;
+                        false
+                    }
+                }
             }
         }
     }
@@ -110,6 +124,11 @@ impl Job {
     /// The lane's index; retries and replays go back to it.
     pub(crate) fn lane_index(&self) -> u8 {
         self.lane
+    }
+
+    /// Its idempotency key, shared with the index.
+    pub(crate) fn key_arc(&self) -> Option<&Arc<[u8]>> {
+        self.key.as_ref()
     }
 
     /// The options it was submitted with, carried over to its retries.
@@ -229,6 +248,26 @@ impl Job {
     /// ```
     pub fn lane(&self) -> &str {
         self.shared.lanes.name(self.lane)
+    }
+
+    /// The idempotency key it was submitted with
+    /// ([`JobBuilder::key`](crate::JobBuilder::key)), if any. Retries keep
+    /// it.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use task_io::{Fail, Job, Pool};
+    /// let pool = Pool::builder().workers(1..=1).build()?;
+    /// pool.register("charge", |job: &Job| match job.key() {
+    ///     Some(order) if order.starts_with(b"order-") => Ok(()),
+    ///     _ => Err(Fail::permanent("a charge needs its order as the key")),
+    /// })?;
+    /// pool.job("charge", b"").key("order-9").submit()?;
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn key(&self) -> Option<&[u8]> {
+        self.key.as_deref()
     }
 
     /// When the job should be done by, if it was submitted with

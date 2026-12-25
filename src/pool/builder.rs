@@ -1,6 +1,7 @@
 //! `Builder`: every setting checked once, at `build`.
 
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use crate::error::BuildError;
 use crate::pool::{Pool, lane};
@@ -16,6 +17,14 @@ pub(crate) const MAX_PAYLOAD_LIMIT: usize = 1 << 30;
 pub(crate) const MIN_DELAYED_CAPACITY: usize = 1024;
 /// The largest delayed capacity `build` accepts.
 pub(crate) const MAX_DELAYED_CAPACITY: usize = 1 << 24;
+/// How long a completed idempotency key is remembered by default: a day of
+/// client retries.
+const DEFAULT_DEDUPE_WINDOW: Duration = Duration::from_secs(24 * 3_600);
+/// Completed keys remembered by default: about 34 MiB at 128-byte keys (an
+/// estimate), allocated only as keys arrive.
+const DEFAULT_DEDUPE_CAPACITY: usize = 1 << 18;
+/// The most completed keys a pool remembers.
+const MAX_DEDUPE_CAPACITY: usize = 1 << 24;
 
 /// Settings for a [`Pool`], each with a safe default; [`build`](Self::build)
 /// checks them all, so nothing is checked later on the job path.
@@ -44,6 +53,8 @@ pub struct Builder {
     pub(crate) payload_limit: usize,
     pub(crate) delayed_capacity: usize,
     pub(crate) retries: RetryPolicy,
+    pub(crate) dedupe_window: Duration,
+    pub(crate) dedupe_capacity: usize,
 }
 
 impl Default for Builder {
@@ -55,6 +66,8 @@ impl Default for Builder {
             payload_limit: 64 * 1024,
             delayed_capacity: 1 << 20,
             retries: RetryPolicy::DEFAULT,
+            dedupe_window: DEFAULT_DEDUPE_WINDOW,
+            dedupe_capacity: DEFAULT_DEDUPE_CAPACITY,
         }
     }
 }
@@ -195,6 +208,46 @@ impl Builder {
         self
     }
 
+    /// How long a completed idempotency key refuses a job with the same
+    /// key (default 24 hours). A key in flight refuses duplicates until its
+    /// job completes, whatever the window; 0 keeps only those.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// let pool = task_io::Pool::builder()
+    ///     .dedupe_window(Duration::from_secs(3_600))
+    ///     .build()?;
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn dedupe_window(mut self, window: Duration) -> Self {
+        self.dedupe_window = window;
+        self
+    }
+
+    /// How many completed idempotency keys the pool remembers (default
+    /// 262,144; at most 16,777,216). Past it, the oldest is forgotten before
+    /// its window ends, so the window holds for the most recent keys only.
+    /// Keys of jobs in flight are not counted and never forgotten. Each
+    /// remembered key costs about 130 bytes plus the key (an estimate).
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// use task_io::{BuildError, Pool};
+    ///
+    /// let pool = Pool::builder().dedupe_capacity(1 << 20).build()?;
+    /// # pool.shutdown(Duration::from_secs(5))?;
+    /// assert!(matches!(
+    ///     Pool::builder().dedupe_capacity(1 << 30).build(),
+    ///     Err(BuildError::DedupeCapacity)
+    /// ));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn dedupe_capacity(mut self, keys: usize) -> Self {
+        self.dedupe_capacity = keys;
+        self
+    }
+
     /// Checks every setting and starts the pool's threads.
     ///
     /// # Errors
@@ -224,6 +277,9 @@ impl Builder {
         }
         if !(MIN_DELAYED_CAPACITY..=MAX_DELAYED_CAPACITY).contains(&self.delayed_capacity) {
             return Err(BuildError::DelayedCapacity);
+        }
+        if self.dedupe_capacity > MAX_DEDUPE_CAPACITY {
+            return Err(BuildError::DedupeCapacity);
         }
         self.retries.check()?;
         let start = cores.clamp(floor.max(1), cap);

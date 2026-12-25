@@ -36,7 +36,7 @@ The local pipeline, in memory, is what `0.3.0` locks; every item below is in it 
 | Submitting | `submit`, `try_submit`, `submit_after`, `submit_at`, `job` (`JobBuilder`: lane, key, deadline, attempts), `cancel` | 0.3.0 |
 | Schedules | `cron`, `unschedule`, `Cron` (`parse`, `next_after`, `FromStr`) | 0.3.0 |
 | Failures | `Fail::retry`, `Fail::retry_after`, `Fail::permanent`, `RetryPolicy`, retry budgets, circuit breakers, `Dlq` | 0.3.0 |
-| Idempotency | `JobBuilder::key`, `Builder::dedupe_window` | 0.3.0 |
+| Idempotency | `JobBuilder::key`, `Job::key`, `Builder::dedupe_window`, `Builder::dedupe_capacity` | 0.3.0 |
 | Seams | `Store` with the memory store and the conformance suite, `EventSink` | 0.3.0 |
 | Durability | `Builder::durable`, `Sealer` | 0.4.0 |
 | Isolation, async | `register_isolated`, `worker_main`, `Executor` | 0.5.0 |
@@ -115,7 +115,7 @@ impl Pool {
 | `try_submit` | As `submit`, but never waits: `SubmitError::Full` at once. |
 | `submit_after` / `submit_at` | Delayed jobs. Never run early. `submit_at` takes wall-clock time; a time in the past runs now. A `submit_at` job also never runs before its time when the system clock is set back meanwhile; a clock set forward does not bring it earlier. When the pool already holds `delayed_capacity` delayed jobs and retries, the submit waits for room until the job's deadline, then returns `SubmitError::DelayedFull`. |
 | `job` | The Tier 2 builder for one job (lane, key, deadline, tenant, attempts). |
-| `cron` | Runs `name` on a schedule. Five fields (minute, hour, day of month, month, day of week) or six with seconds first: lists, ranges, steps, month and day names, 0 or 7 for Sunday, and `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`; at most 256 bytes of ASCII. Evaluated in UTC. A day-of-month and day-of-week both set means either matches (Vixie rule). An expression that can never fire is refused, and so are an unknown handler, a payload over the limit, and a pool that is shutting down (`CronError::Submit`); a pool holds at most 65,536 schedules (`CronError::TooMany`). A tick never runs before its second begins by the wall clock; a clock set back never runs a tick twice; a schedule several ticks behind (the clock set forward, or a lane that stayed full) runs once, then goes on from its next tick after the present. While any schedule waits, the timer reads the wall clock at least once a second, so a tick runs at most about a second late after a clock step. `unschedule` stops a schedule: no tick of it is submitted after it returns, and one already submitted still runs. Each tick is submitted with an idempotency key made of the handler name, the expression, a hash of the payload, and the tick's time, so several pools sharing one store, each with the same schedule registered, run each tick once. A tick missed while no pool ran is not replayed; the next one runs. |
+| `cron` | Runs `name` on a schedule. Five fields (minute, hour, day of month, month, day of week) or six with seconds first: lists, ranges, steps, month and day names, 0 or 7 for Sunday, and `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`; at most 256 bytes of ASCII. Evaluated in UTC. A day-of-month and day-of-week both set means either matches (Vixie rule). An expression that can never fire is refused, and so are an unknown handler, a payload over the limit, and a pool that is shutting down (`CronError::Submit`); a pool holds at most 65,536 schedules (`CronError::TooMany`). A tick never runs before its second begins by the wall clock; a clock set back never runs a tick twice; a schedule several ticks behind (the clock set forward, or a lane that stayed full) runs once, then goes on from its next tick after the present. While any schedule waits, the timer reads the wall clock at least once a second, so a tick runs at most about a second late after a clock step. `unschedule` stops a schedule: no tick of it is submitted after it returns, and one already submitted still runs. With the store integration, each tick is submitted with an idempotency key made of the handler name, the expression, a hash of the payload, and the tick's time, so several pools sharing one store, each with the same schedule registered, run each tick once; one pool runs each tick once without it (D-043, D-048). A tick missed while no pool ran is not replayed; the next one runs. |
 | `cancel` | Cancels a job that has not started. A job that already started is not interrupted; the result says which (`Cancelled::NotStarted`, `Cancelled::AlreadyRunning`, `Cancelled::AlreadyDone`). |
 | `running` | The jobs the workers are running now, one entry per busy worker: id, handler, lane, attempt, deadline, whether it was abandoned, and the worker. A snapshot read from the workers' records without a lock and with nothing added to the job path; it allocates the list. No start time: keeping one would read the clock on every job (10 to 20 ns, about a tenth of a job's cost); a watchdog compares the deadline with the time, or remembers when it first saw an id; the controller reports a sampled start. |
 | `running_job` | The entry `running` would list for one id, or `None` if no worker runs it, found without building the list; it allocates only the two names, and only when it finds the job. For a watchdog that asks about one job when its own lease or timeout fires. |
@@ -227,7 +227,7 @@ impl Fail {
 }
 ```
 
-`key` and `extend_lease` arrive with idempotency keys and leases; `id`, `name`, `payload`, `attempt`, `lane`, `deadline`, `is_abandoned`, and `submit` ship now. `is_abandoned` is true once `Pool::abandon` gave up on the job or shutdown's deadline passed while it ran: whatever the handler returns then is ignored, so a long handler can check it between steps and stop. It is one relaxed load of the worker's own record. `deadline` is the time the job became due plus the deadline it was submitted with (`None` without one); a job whose deadline has passed still runs, and the handler decides what a late run is worth (D-041).
+`extend_lease` arrives with leases; `id`, `name`, `payload`, `attempt`, `key`, `lane`, `deadline`, `is_abandoned`, and `submit` ship now. `key` is the idempotency key the job was submitted with (`None` without one); retries keep it. `is_abandoned` is true once `Pool::abandon` gave up on the job or shutdown's deadline passed while it ran: whatever the handler returns then is ignored, so a long handler can check it between steps and stop. It is one relaxed load of the worker's own record. `deadline` is the time the job became due plus the deadline it was submitted with (`None` without one); a job whose deadline has passed still runs, and the handler decides what a late run is worth (D-041).
 
 - A handler is any `Fn(&Job) -> Result<(), Fail> + Send + Sync + 'static`, a plain function or a closure.
 - `Fail::retry` is temporary: the job is retried with exponential backoff and full jitter, inside the handler's retry budget. `Fail::permanent` sends it to the DLQ at once.
@@ -264,14 +264,15 @@ pool.job("charge_card", &payload)
 
 A job with a key is refused (`SubmitError::Duplicate`) if the same key completed or is in flight within the dedupe window.
 
-`lane`, `deadline`, `after`, `at`, `max_attempts`, `submit`, and `try_submit` ship now; `tenant` and `key` join with tenant quotas and the dedupe window. Their rules (D-041, D-044):
+`lane`, `key`, `deadline`, `after`, `at`, `max_attempts`, `submit`, and `try_submit` ship now; `tenant` joins with tenant quotas. Their rules (D-041, D-044, D-048):
 
 - `lane` names one of the pool's lanes (`Builder::lane`), `"default"` when not called. A name the pool does not have makes `submit` and `try_submit` return `SubmitError::UnknownLane` before anything else is checked. Retries and replays from the DLQ keep the job's lane. The lane rides in the job's header, so it costs no clock read and no room in the cell.
 
+- `key` is 1 to 128 bytes (`SubmitError::BadKey` otherwise, checked after the lane); hash a longer natural key first. The key is held from the moment the job is accepted, through its delay, its runs, and its retries, and a second job with the same key is refused with `SubmitError::Duplicate` naming the first. When the job completes, the key keeps refusing for the dedupe window. When it does not complete (dead-lettered, abandoned with either `Disposition`, refused at submit, or handed back by `shutdown`), the key is free at once, so the same work can be sent again; replaying a dead job claims its key again and is refused if a new job holds it. Keys are compared whole, never by hash alone. Delivery is at-least-once with at-most-once effect per key within the window (D-007): a handler that crashes the process after its effect can run again.
 - The deadline counts from when the job is due: the submit call, or the end of its delay. It also bounds how long `submit` waits for room (1 s without one); `try_submit` never waits. The handler reads it as `Job::deadline`; task-io does not drop a late job.
 - `after` and `at` replace each other; they behave as `submit_after` and `submit_at`.
 - `max_attempts` replaces the pool's `RetryPolicy::max_attempts` for this job; backoff and budget still come from the pool. 0 counts as 1. Retries keep the job's deadline and attempt limit; a job replayed from the DLQ is a new job under the pool's policy.
-- Cost: a job whose payload is at most 48 bytes keeps its options in its ring cell, so options add one clock read for a deadline and no allocation; a larger payload goes out of line with its options, as a payload over 64 bytes always does. A plain `submit` never touches this code.
+- Cost: a job whose payload is at most 48 bytes keeps its options in its ring cell, so options add one clock read for a deadline and no allocation; a larger payload goes out of line with its options, as a payload over 64 bytes always does. A job with a key always goes out of line with its key, and claims the key in a sharded index under one short lock: about 310 ns a submit with 10,000 keys held and about 620 ns with 500,000, against about 40 ns without a key (Windows, one thread; indicative runs, not the K-01 gate). A plain `submit` never touches this code.
 
 ---
 
@@ -288,6 +289,7 @@ impl Builder {
     pub fn payload_limit(self, bytes: usize) -> Self;
     pub fn retries(self, policy: RetryPolicy) -> Self;
     pub fn dedupe_window(self, d: Duration) -> Self;
+    pub fn dedupe_capacity(self, keys: usize) -> Self;              // completed keys remembered
     pub fn lease(self, d: Duration) -> Self;
     pub fn durable(self, dir: impl AsRef<Path>) -> Self;            // task-io's own durable log store
     pub fn store(self, store: impl Store) -> Self;                  // or any other store
@@ -315,7 +317,7 @@ The wait before attempt `n + 1` is a uniform random time between 0 and `min(max,
 
 Lanes (D-044): every pool has `"default"`, weight 1 unless `lane("default", w)` sets it, and up to 63 more. Each worker serves the lanes by deficit round robin with its own counters, so picking a lane writes nothing shared: it takes up to a lane's weight in jobs from it, then moves on, and a lane found empty keeps no credit. While every lane has work, each gets its weight's share of every worker; an idle lane's share goes to the others; and a lane with work waits at most one round, the sum of the other lanes' weights in jobs, per worker. A lane full of due delayed jobs or retries never holds back another lane's: the timer keeps a job that finds its lane full and moves it in when there is room, oldest first, and the job keeps its place in the delayed limit meanwhile. A cron tick that waits so is the only one taken from its schedule until it goes in. Each lane's ring is allocated at `build`: 88 bytes a job, 5.5 MiB a lane at the default capacity.
 
-`build` checks every value and returns a `BuildError` naming the bad one (a floor above the cap, a lane weight of zero or above 1,000, a lane name that is bad or declared twice, more than 64 lanes, a lane capacity of zero, an unwritable durable directory). Nothing is checked later on the job path.
+`build` checks every value and returns a `BuildError` naming the bad one (a floor above the cap, a lane weight of zero or above 1,000, a lane name that is bad or declared twice, more than 64 lanes, a lane capacity of zero, a dedupe capacity above 16,777,216, an unwritable durable directory). Nothing is checked later on the job path.
 
 ---
 
@@ -386,14 +388,14 @@ Every error type is `#[non_exhaustive]`, implements `std::error::Error`, and nam
 | Type | Variants (draft) |
 |---|---|
 | `Error` | `Build(BuildError)`, `Register(RegisterError)`, `Submit(SubmitError)`, `Shutdown(ShutdownError)`, `Os(std::io::Error)` |
-| `SubmitError` | `Full { lane }` (wait and retry, or raise `lane_capacity`), `TooLarge { size, limit }`, `UnknownHandler { name }`, `UnknownLane { lane }` (declare it with `Builder::lane`), `Duplicate { existing }` (the job holding the key; the key itself is not echoed back, since it can be sensitive), `Quota { tenant }`, `DelayedFull { limit }` (the pool holds its limit of delayed jobs and retries; wait, or raise `delayed_capacity`, D-040), `ShuttingDown`, `Store(StoreError)` |
+| `SubmitError` | `Full { lane }` (wait and retry, or raise `lane_capacity`), `TooLarge { size, limit }`, `UnknownHandler { name }`, `UnknownLane { lane }` (declare it with `Builder::lane`), `BadKey { len, limit }` (a key of 0 or more than 128 bytes), `Duplicate { existing }` (the job holding the key; the key itself is not echoed back, since it can be sensitive), `Quota { tenant }`, `DelayedFull { limit }` (the pool holds its limit of delayed jobs and retries; wait, or raise `delayed_capacity`, D-040), `ShuttingDown`, `Store(StoreError)` |
 | `RegisterError` | `AlreadyRegistered { name }`, `InvalidName { name }`, `IsolationUnavailable`, `TooMany { limit }` (1,024 handlers per pool, D-039) |
 | `CronError` | `Parse { at, reason }`, `NeverFires`, `UnknownSchedule`, `TooMany { limit }`, `Submit(SubmitError)` |
 | `CancelError` | `UnknownJob`, `Store(StoreError)` |
 | `AbandonError` | `NotRunning` |
 | `LeaseError` | `Expired` (the job was handed to another worker; stop and return) |
 | `ReplayError` | `NotInDlq`, `Store(StoreError)`, `Submit(SubmitError)` (the lane is full or the pool is shutting down; the job stays in the DLQ) |
-| `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }` (0 or above 1,000), `LaneName { lane }` (empty, over 64 bytes, a character other than ASCII letters, digits, and `-_.:`, or declared twice), `TooManyLanes { limit }` (64, `"default"` included), `LaneCapacity` (0 or above 16,777,216), `DelayedCapacity` (below 1,024 or above 16,777,216, D-040), `PayloadLimit`, `Retries { reason }`, `Durable(std::io::Error)`, `Threads(std::io::Error)` (the OS refused a pool thread) |
+| `BuildError` | `Workers { floor, cap }`, `LaneWeight { lane }` (0 or above 1,000), `LaneName { lane }` (empty, over 64 bytes, a character other than ASCII letters, digits, and `-_.:`, or declared twice), `TooManyLanes { limit }` (64, `"default"` included), `LaneCapacity` (0 or above 16,777,216), `DelayedCapacity` (below 1,024 or above 16,777,216, D-040), `DedupeCapacity` (above 16,777,216, D-048), `PayloadLimit`, `Retries { reason }`, `Durable(std::io::Error)`, `Threads(std::io::Error)` (the OS refused a pool thread) |
 | `ShutdownError` | `FromHandler`, `Store(StoreError)` |
 | `StoreError` | `Unavailable { retry_after: Option<Duration> }` (transient: a network error, a failover, a rate limit; task-io retries the call with backoff and full jitter), `Timeout` (the call passed the store's `call_timeout`; also transient), `Io(std::io::Error)`, `Corrupt { at }`, `Full`, `Sealer(String)`, `Other(Box<dyn std::error::Error + Send + Sync>)` (backend-specific, treated as permanent). `StoreError::is_transient()` says which kind it is. |
 
@@ -539,7 +541,8 @@ Proposed; each is confirmed or changed by measurement in `0.2.0`.
 | inline payload | 64 bytes | allocation-free dispatch for typical payloads (I-16, I-36) |
 | retries | 10 attempts, backoff 100 ms doubling to 1 h, full jitter | survives an outage of several hours without a storm |
 | retry budget | 10% of a handler's recent attempts | caps retry traffic against a failing downstream (I-22) |
-| dedupe window | 24 h, bounded entries | covers a day of client retries |
+| dedupe window | 24 h | covers a day of client retries; 0 keeps only keys in flight |
+| completed keys remembered | 262,144 (up to 16,777,216) | about 130 bytes plus the key each (an estimate), so about 34 MiB at 128-byte keys, allocated only as keys arrive; past it the oldest completed key is forgotten early. Keys in flight are bounded by the lanes and the delayed capacity, not by this |
 | lease | 30 s, extendable | long enough for most handlers, short enough to repair a stuck one quickly |
 | DLQ | 1,048,576 entries | bounded; oldest go to the event sink first |
 | cron schedules | 65,536 per pool | bounded; far more than any one service registers |

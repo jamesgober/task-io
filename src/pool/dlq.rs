@@ -18,6 +18,8 @@ pub(crate) struct Dead {
     /// The lane it ran in; a replay goes back to it.
     pub(crate) lane: u8,
     pub(crate) payload: Box<[u8]>,
+    /// Its idempotency key: a replay claims it again.
+    pub(crate) key: Option<std::sync::Arc<[u8]>>,
 }
 
 #[derive(Default)]
@@ -226,9 +228,14 @@ impl Dlq<'_> {
             return Err(ReplayError::NotInDlq);
         };
         let seq = *seq;
-        let new_id = shared
-            .submit_index(dead.handler, dead.lane, &dead.payload, None, Extra::NONE)
-            .map_err(ReplayError::Submit)?;
+        // A keyed job claims its key again: refused if the same work was
+        // submitted anew since it died.
+        let (h, lane, bytes) = (dead.handler, dead.lane, &dead.payload);
+        let new_id = match dead.key.clone() {
+            None => shared.submit_index(h, lane, bytes, None, Extra::NONE),
+            Some(key) => shared.submit_keyed(h, lane, bytes, None, Extra::NONE, key),
+        }
+        .map_err(ReplayError::Submit)?;
         q.jobs.remove(&id);
         q.order.remove(&seq);
         Ok(new_id)
@@ -284,6 +291,7 @@ mod tests {
             },
             handler: 0,
             lane: 0,
+            key: None,
             payload: Box::new([]),
         }
     }

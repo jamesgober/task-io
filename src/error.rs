@@ -120,6 +120,13 @@ pub enum SubmitError {
         /// The name that was given.
         lane: String,
     },
+    /// The idempotency key is empty or longer than the limit.
+    BadKey {
+        /// The key's length in bytes.
+        len: usize,
+        /// The longest key accepted, in bytes.
+        limit: usize,
+    },
     /// A job with the same idempotency key completed or is in flight within
     /// the dedupe window.
     Duplicate {
@@ -161,6 +168,10 @@ impl fmt::Display for SubmitError {
             SubmitError::UnknownLane { lane } => write!(
                 f,
                 "the pool has no lane {lane:?}; declare it with Builder::lane"
+            ),
+            SubmitError::BadKey { len, limit } => write!(
+                f,
+                "idempotency key of {len} bytes; a key is 1 to {limit} bytes (hash a longer one)"
             ),
             SubmitError::Duplicate { existing } => write!(
                 f,
@@ -484,6 +495,8 @@ pub enum BuildError {
     LaneCapacity,
     /// A delayed capacity below 1,024 or above 16,777,216.
     DelayedCapacity,
+    /// A dedupe capacity above 16,777,216 done keys.
+    DedupeCapacity,
     /// A payload limit of zero, or one above what the store accepts.
     PayloadLimit,
     /// A retry policy that cannot work.
@@ -523,6 +536,10 @@ impl fmt::Display for BuildError {
             BuildError::DelayedCapacity => write!(
                 f,
                 "delayed capacity is below 1,024 or above 16,777,216 jobs; pick one in that range"
+            ),
+            BuildError::DedupeCapacity => write!(
+                f,
+                "dedupe capacity is above 16,777,216 keys; pick one up to that"
             ),
             BuildError::PayloadLimit => write!(
                 f,
@@ -831,6 +848,16 @@ mod tests {
                 false,
             ),
             (Box::new(BuildError::PayloadLimit), "payload limit", false),
+            (
+                Box::new(BuildError::DedupeCapacity),
+                "dedupe capacity",
+                false,
+            ),
+            (
+                Box::new(SubmitError::BadKey { len: 0, limit: 128 }),
+                "1 to 128 bytes",
+                false,
+            ),
             (
                 Box::new(BuildError::Retries { reason: "r" }),
                 "retry policy",
